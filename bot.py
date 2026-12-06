@@ -148,6 +148,22 @@ logging.basicConfig(
 )
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+class RoutineSchedulerLogFilter(logging.Filter):
+    """Hide routine execution messages for frequently scheduled jobs."""
+
+    def filter(self, record):
+        if record.levelno >= logging.WARNING:
+            return True
+        message = record.getMessage()
+        for job_name in ("hcloud_action_tracking_job", "cidr_monitor_job"):
+            if message.startswith((f'Running job "{job_name} ', f'Job "{job_name} ')):
+                return False
+        return True
+
+
+logging.getLogger("apscheduler.executors.default").addFilter(RoutineSchedulerLogFilter())
 logger = logging.getLogger(__name__)
 
 DEFAULT_HEALTH_CHECK_INTERVAL_SECONDS = 310
@@ -211,6 +227,10 @@ async def reschedule_health_check_job(application: Application, interval_seconds
         first=first_seconds,
         name="health_check_job"
     )
+    for job in job_queue.get_jobs_by_name('cidr_monitor_job'):
+        job.schedule_removal()
+    job_queue.run_repeating(cidr_monitor_job, interval=interval_seconds,
+                            first=first_seconds+15, name='cidr_monitor_job')
     logger.info(f"Health check job scheduled every {interval_seconds} seconds.")
 
 def colored_online_status(is_online: bool) -> str:
@@ -1466,6 +1486,7 @@ async def hcloud_send_result(update, context, result, text, markup, back='hcloud
             pending.append(aid)
             text += '\n' + get_text('messages.hcloud_operation_running', lang, action_id=aid)
     if pending:
+        # Keep credentials out of persisted bot_data and out of callback payloads.
         ticket = secrets.token_hex(6)
         context.bot_data.setdefault('hcloud_action_tickets', {})[ticket] = {'account': account, 'actions': pending, 'back': back,
                                                                          'created': time.time(), 'user': update.effective_user.id}
@@ -1608,6 +1629,7 @@ async def hcloud_buy_ip_callback(update, context):
     if pending.get('nonce') != nonce or pending.get('account') != account or time.time() - pending.get('created', 0) > 600:
         await hcloud_list_error(update, context, get_text('messages.hcloud_confirmation_expired', lang))
         return
+    # Consume before the first await: parallel double-clicks cannot both issue POST.
     context.user_data.pop('hcloud_purchase', None)
     result = await hcloud_get_pricing(token)
     pricing = result.get('pricing') or {}
@@ -1840,6 +1862,7 @@ async def hcloud_api_request(token: str, method: str, endpoint: str, **kwargs):
         r.raise_for_status()
         data = r.json() if r.content else {}
         data["success"] = True
+        # Synchronous deletions have no Action to trigger a later history refresh.
         if method.lower() == 'delete' and not hcloud_actions_from_result(data):
             account = next((name for name, value in HETZNER_CLOUD_ACCOUNTS.items() if value == token), None)
             if account:
@@ -2728,6 +2751,7 @@ async def hcloud_check_traffic_alerts(context, config):
                 notified[key] = True
                 changed = True
     if changed:
+        # Merge only this alert state into the latest config, preserving concurrent admin edits.
         latest = load_config()
         if latest is not None:
             for name, alert in [('hcloud_traffic_alerts', settings), ('hcloud_outgoing_alerts', outgoing_settings)]:
@@ -2885,6 +2909,362 @@ def clear_pending_primary_change(policy_name: str, expected_ip: str) -> bool:
 
     return False
 
+CIDR_MAX_HOSTS = 256
+CIDR_MAX_TOTAL_HOSTS = 1024
+CIDR_BATCH_SIZE = 16
+CIDR_MONITOR_LOCK = asyncio.Lock()
+
+def cidr_scan_settings(config):
+    settings = config.get('settings', {})
+    if not isinstance(settings, dict):
+        settings = {}
+    def bounded(key, default, maximum):
+        try:
+            return max(1, min(maximum, int(settings.get(key, default))))
+        except (TypeError, ValueError, OverflowError):
+            return default
+    return {'batch_size': bounded('cidr_batch_size', CIDR_BATCH_SIZE, 256),
+            'concurrency': bounded('cidr_concurrency', 2, 8),
+            'round_report': settings.get('cidr_round_report', False) is True}
+
+async def cidr_save_progress(context):
+    context.bot_data['check_host_rate_limit'] = check_host.rate_limit_state()
+    await context.application.update_persistence()
+    await context.application.persistence.flush()
+
+async def cidr_settings_callback(update, context):
+    if not is_admin(update):
+        return
+    await update.callback_query.answer()
+    for key in ('state', 'cidr_setting_field', 'monitor_add_step', 'monitor_edit_step',
+                'new_monitor_data', 'awaiting_health_check_interval', 'last_health_interval_prompt'):
+        context.user_data.pop(key, None)
+    lang = get_user_lang(context)
+    config = load_config() or {}
+    settings = cidr_scan_settings(config)
+    text = get_text('messages.cidr_settings', lang, batch=settings['batch_size'],
+                    concurrency=settings['concurrency'], interval=format_health_interval(get_health_check_interval_seconds(config), lang),
+                    report=get_text('buttons.cidr_report_on' if settings['round_report'] else 'buttons.cidr_report_off', lang))
+    buttons = [[InlineKeyboardButton(get_text('buttons.cidr_set_batch', lang), callback_data='cidr_setting|batch_size')],
+               [InlineKeyboardButton(get_text('buttons.cidr_set_concurrency', lang), callback_data='cidr_setting|concurrency')],
+               [InlineKeyboardButton(get_text('buttons.cidr_toggle_report', lang), callback_data='cidr_setting|round_report')],
+               [InlineKeyboardButton(get_text('buttons.cidr_interval', lang), callback_data='health_interval_menu')],
+               [InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data='monitors_menu')]]
+    await send_or_edit(update, context, text, InlineKeyboardMarkup(buttons))
+
+async def cidr_setting_callback(update, context):
+    if not is_admin(update):
+        return
+    query = update.callback_query
+    await query.answer()
+    field = query.data.split('|')[-1]
+    if field not in ('batch_size', 'concurrency', 'round_report'):
+        return
+    config = load_config()
+    if config is None:
+        return
+    if field == 'round_report':
+        if not isinstance(config.get('settings'), dict):
+            config['settings'] = {}
+        config.setdefault('settings', {})['cidr_round_report'] = not cidr_scan_settings(config)['round_report']
+        save_config(config)
+        await cidr_settings_callback(update, context)
+        return
+    context.user_data['state'] = 'awaiting_cidr_setting'
+    context.user_data['cidr_setting_field'] = field
+    lang = get_user_lang(context)
+    await send_or_edit(update, context, get_text('messages.cidr_ask_'+field, lang),
+                       InlineKeyboardMarkup([[InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data='cidr_settings')]]))
+
+async def _handle_state_cidr_setting(update, context):
+    if not is_admin(update):
+        return
+    field = context.user_data.get('cidr_setting_field')
+    maximum = {'batch_size': 256, 'concurrency': 8}.get(field)
+    if maximum is None:
+        context.user_data.pop('state', None)
+        return
+    lang = get_user_lang(context)
+    try:
+        value = int(update.message.text.strip())
+        if not 1 <= value <= maximum:
+            raise ValueError('Outside setting bounds')
+    except ValueError:
+        await update.message.reply_text(get_text('messages.cidr_ask_'+field, lang), parse_mode='HTML')
+        return
+    config = load_config()
+    if config is None:
+        return
+    if not isinstance(config.get('settings'), dict):
+        config['settings'] = {}
+    config.setdefault('settings', {})['cidr_'+field] = value
+    save_config(config)
+    context.user_data.pop('state', None)
+    context.user_data.pop('cidr_setting_field', None)
+    await update.message.reply_text(get_text('messages.cidr_setting_saved', lang, value=value),
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(get_text('buttons.cidr_settings', lang), callback_data='cidr_settings')]]), parse_mode='HTML')
+
+def cidr_monitor_hosts(address):
+    """Bound expansion before iterating. Ordinary IP/domain monitors return None."""
+    if not isinstance(address, str) or '/' not in address:
+        return None
+    network = ipaddress.ip_network(address.strip(), strict=False)
+    count = network.num_addresses
+    if network.version == 4 and network.prefixlen < 31:
+        count -= 2
+    elif network.version == 6 and network.prefixlen < 127:
+        count -= 1
+    if count > CIDR_MAX_HOSTS:
+        raise ValueError('CIDR exceeds host limit')
+    return [str(ip) for ip in network.hosts()]
+
+def cidr_validate_address(address, config, exclude_index=None):
+    hosts = cidr_monitor_hosts(address)
+    if hosts is None:
+        return address.strip()
+    total = len(hosts)
+    for index, monitor in enumerate(config.get('standalone_monitors', [])):
+        if index == exclude_index:
+            continue
+        other_hosts = cidr_monitor_hosts(monitor.get('ip'))
+        total += len(other_hosts or [])
+    if total > CIDR_MAX_TOTAL_HOSTS:
+        raise ValueError('Total CIDR host limit exceeded')
+    return str(ipaddress.ip_network(address.strip(), strict=False))
+
+def cidr_monitor_key(monitor, group):
+    # Port, node/threshold changes require a new baseline; unrelated config stays intact.
+    signature = [monitor.get('cidr_id', monitor.get('monitor_name')), monitor.get('ip'),
+                 monitor.get('check_port'), monitor.get('monitoring_group'),
+                 sorted(set(group.get('nodes') or [])), group.get('threshold')]
+    return hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
+
+def cidr_monitor_specs(config, enabled_only=True):
+    specs = []
+    total = 0
+    for index, monitor in enumerate(config.get('standalone_monitors', [])):
+        if enabled_only and not monitor.get('enabled', True):
+            continue
+        try:
+            hosts = cidr_monitor_hosts(monitor.get('ip'))
+            if hosts is None:
+                continue
+            group = config.get('monitoring_groups', {}).get(monitor.get('monitoring_group'), {})
+            nodes = sorted(set(group.get('nodes') or []))
+            threshold = int(group.get('threshold', 0))
+            port = int(monitor.get('check_port', 0))
+            if not nodes or not 1 <= threshold <= len(nodes) or not 1 <= port <= 65535:
+                raise ValueError('Invalid CIDR monitoring group/port')
+            if total + len(hosts) > CIDR_MAX_TOTAL_HOSTS:
+                raise ValueError('Total CIDR host limit exceeded')
+            total += len(hosts)
+            specs.append({'index': index, 'monitor': monitor, 'hosts': hosts, 'nodes': nodes,
+                          'threshold': threshold, 'port': port, 'key': cidr_monitor_key(monitor, group)})
+        except (ValueError, TypeError):
+            logger.warning('Skipping invalid CIDR monitor: %s', monitor.get('monitor_name'))
+    return specs
+
+async def cidr_check_host(spec, ip):
+    """Only configured nodes count. Missing/auto-fallback results cannot imply UP."""
+    target = f'[{ip}]' if ':' in ip else ip
+    results = await check_host.perform_check(target, spec['port'], spec['nodes'], allow_fallback=False)
+    if results is None and check_host.rate_limit_remaining():
+        raise check_host.CheckHostRateLimited()
+    if not isinstance(results, dict):
+        return None
+    values = [results[node] for node in spec['nodes'] if type(results.get(node)) is bool]
+    failures = values.count(False)
+    successes = values.count(True)
+    if failures >= spec['threshold']:
+        return False
+    if successes > len(spec['nodes']) - spec['threshold']:
+        return True
+    return None
+
+async def cidr_send_summary(context, recipients, message_key, down_ips, **summary):
+    """Include unreachable addresses, splitting large lists into short messages."""
+    pages = max(1, math.ceil(len(down_ips) / 16))
+    for page in range(pages):
+        await send_notification(context, recipients, message_key,
+            ips='\n'.join(down_ips[page*16:(page+1)*16]) or '—',
+            report_page=f' ({page+1}/{pages})' if pages > 1 else '', **summary)
+
+
+async def cidr_monitor_job(context: ContextTypes.DEFAULT_TYPE):
+    """Independent, bounded rotating scan; does not add ranges to DNS/failover checks."""
+    if CIDR_MONITOR_LOCK.locked():
+        return
+    async with CIDR_MONITOR_LOCK:
+        config = load_config()
+        if config is None:
+            return
+        if check_host.rate_limit_remaining():
+            await cidr_save_progress(context)
+            return
+        scan_settings = cidr_scan_settings(config)
+        states = context.bot_data.setdefault('cidr_monitor_status', {})
+        all_specs = cidr_monitor_specs(config, enabled_only=False)
+        valid_keys = {spec['key'] for spec in all_specs}
+        for key in list(states):
+            if key not in valid_keys:
+                states.pop(key, None)
+        specs = [spec for spec in all_specs if spec['monitor'].get('enabled', True)]
+        queue = [(spec, ip) for spec in specs for ip in spec['hosts']]
+        if not queue:
+            return
+        cursor = int(context.bot_data.get('cidr_scan_cursor', 0)) % len(queue)
+        batch = [queue[(cursor + offset) % len(queue)] for offset in range(min(scan_settings['batch_size'], len(queue)))]
+        started = 0
+        interval = get_health_check_interval_seconds(config)
+        deadline = time.monotonic() + max(20, min(1800, interval-5))
+        start_spacing = max(1.0, min(5.0, interval/max(1, len(batch))*0.5))
+        next_start = time.monotonic()
+        start_lock = asyncio.Lock()
+        deferred = []
+        observations = []
+
+        async def worker():
+            nonlocal started, next_start
+            while True:
+                async with start_lock:
+                    if started >= len(batch) or check_host.rate_limit_remaining():
+                        return
+                    delay = max(0.0, next_start-time.monotonic())
+                    if time.monotonic()+delay >= deadline:
+                        return
+                    if delay:
+                        await asyncio.sleep(delay)
+                    if check_host.rate_limit_remaining():
+                        return
+                    offset = started
+                    spec, ip = batch[offset]
+                    started += 1
+                    next_start = time.monotonic()+start_spacing
+                try:
+                    online = await asyncio.wait_for(cidr_check_host(spec, ip),
+                                                    timeout=min(120, max(0.1, deadline-time.monotonic())))
+                except check_host.CheckHostRateLimited:
+                    deferred.append(offset)
+                    return
+                except Exception:
+                    online = None
+                observations.append((spec, ip, online))
+
+        await asyncio.gather(*(worker() for _ in range(min(scan_settings['concurrency'], len(batch)))))
+        advance = min(deferred) if deferred else started
+        context.bot_data['cidr_scan_cursor'] = (cursor + advance) % len(queue)
+        # Discard in-flight results if the monitor was removed, disabled or edited.
+        latest_config = load_config()
+        if latest_config is None:
+            return
+        current = {spec['key']: spec for spec in cidr_monitor_specs(latest_config)}
+        changes = {}
+        stamp = datetime.now(timezone.utc).isoformat()
+        for spec, ip, online in observations:
+            if spec['key'] not in current:
+                continue
+            state = states.setdefault(spec['key'], {'hosts': {}, 'initial_report_sent': False})
+            previous = state['hosts'].get(ip)
+            # Preserve the last known value but mark an unsuccessful observation unknown.
+            sample = {'online': online if online is not None else (previous or {}).get('online'),
+                      'checked_at': stamp, 'unknown': online is None}
+            state['hosts'][ip] = sample
+            if online is not None and previous is not None and previous.get('online') is not None and previous['online'] != online:
+                changes.setdefault(spec['key'], []).append((ip, online))
+        recipients_map = latest_config.get('notifications', {}).get('recipients', {})
+        notifications_enabled = latest_config.get('notifications', {}).get('enabled', True)
+        try:
+            for key, spec in current.items():
+                state = states.get(key)
+                if not state:
+                    continue
+                monitor = spec['monitor']
+                recipients = set(SUPER_ADMIN_IDS)
+                recipients.update(recipients_map.get(f"__monitor__{monitor.get('monitor_name')}",
+                                                     recipients_map.get('__default__', [])))
+                common = {'monitor_name': str(monitor.get('monitor_name', ''))[:100],
+                          'cidr': monitor.get('ip'), 'port': spec['port']}
+                if notifications_enabled:
+                    for online in (False, True):
+                        ips = [ip for ip, status in changes.get(key, []) if status is online]
+                        for start in range(0, len(ips), 16):
+                            await send_notification(context, recipients,
+                                'messages.cidr_up_alert' if online else 'messages.cidr_down_alert',
+                                ips='\n'.join(ips[start:start+16]), **common)
+                    if scan_settings['round_report']:
+                        samples = [(ip, online) for observed_spec, ip, online in observations if observed_spec['key'] == key]
+                        if samples:
+                            down_ips = sorted((ip for ip, online in samples if online is False), key=ipaddress.ip_address)
+                            await cidr_send_summary(context, recipients, 'messages.cidr_round_report', down_ips,
+                                checked=len(samples), up=sum(online is True for ip, online in samples),
+                                down=len(down_ips), unknown=sum(online is None for ip, online in samples), **common)
+                if not state['initial_report_sent'] and all(
+                    state['hosts'].get(ip, {}).get('online') is not None and not state['hosts'].get(ip, {}).get('unknown', True)
+                    for ip in spec['hosts']
+                ):
+                    if notifications_enabled:
+                        up = sum(state['hosts'][ip]['online'] for ip in spec['hosts'])
+                        down_ips = [ip for ip in spec['hosts'] if state['hosts'][ip]['online'] is False]
+                        await cidr_send_summary(context, recipients, 'messages.cidr_baseline_alert', down_ips,
+                                                up=up, down=len(down_ips), **common)
+                    state['initial_report_sent'] = True
+        finally:
+            # PTB normally persists periodically; explicitly update before flushing too.
+            await cidr_save_progress(context)
+
+async def cidr_status_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, monitor_index=None):
+    if not is_admin(update):
+        return
+    query = update.callback_query
+    await query.answer()
+    lang = get_user_lang(context)
+    try:
+        if monitor_index is None:
+            parts = query.data.split('|')
+            index, page = int(parts[1]), max(0, int(parts[2]))
+        else:
+            index, page = monitor_index, 0
+        config = load_config() or {}
+        monitor = config['standalone_monitors'][index]
+        spec = next((spec for spec in cidr_monitor_specs(config, enabled_only=False) if spec['index'] == index), None)
+        if not spec:
+            raise ValueError('Invalid CIDR monitor')
+        samples = context.bot_data.get('cidr_monitor_status', {}).get(spec['key'], {}).get('hosts', {})
+        up = sum(sample.get('online') is True and not sample.get('unknown') for sample in samples.values())
+        down = sum(sample.get('online') is False and not sample.get('unknown') for sample in samples.values())
+        pages = max(1, math.ceil(len(spec['hosts'])/20))
+        page = min(page, pages-1)
+        text = get_text('messages.cidr_status_header', lang,
+                        monitor_name=escape_html(monitor.get('monitor_name', '')[:100]),
+                        cidr=escape_html(monitor.get('ip')), port=spec['port'],
+                        group=escape_html(str(monitor.get('monitoring_group', ''))[:100]),
+                        total=len(spec['hosts']), up=up, down=down, unknown=len(spec['hosts'])-up-down,
+                        page=page+1, pages=pages)
+        settings = cidr_scan_settings(config)
+        text += get_text('messages.cidr_status_settings', lang, batch=settings['batch_size'],
+                         concurrency=settings['concurrency'], interval=format_health_interval(get_health_check_interval_seconds(config), lang))
+        remaining = check_host.rate_limit_remaining()
+        if remaining:
+            text += get_text('messages.cidr_paused', lang, seconds=math.ceil(remaining))
+        for ip in spec['hosts'][page*20:(page+1)*20]:
+            sample = samples.get(ip, {})
+            icon = '⚪️' if sample.get('online') is None or sample.get('unknown') else ('🟢' if sample['online'] else '🔴')
+            checked = sample.get('checked_at', '')[:19].replace('T', ' ') or '—'
+            text += f"\n{icon} <code>{ip}</code> | {checked} UTC"
+        buttons = []
+        nav = []
+        if page:
+            nav.append(InlineKeyboardButton('⬅️', callback_data=f'cidr_status|{index}|{page-1}'))
+        if page+1 < pages:
+            nav.append(InlineKeyboardButton('➡️', callback_data=f'cidr_status|{index}|{page+1}'))
+        if nav:
+            buttons.append(nav)
+        buttons.append([InlineKeyboardButton(get_text('buttons.refresh', lang), callback_data=f'cidr_status|{index}|{page}')])
+        buttons.append([InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data='monitors_menu')])
+        await send_or_edit(update, context, text, InlineKeyboardMarkup(buttons))
+    except (KeyError, IndexError, ValueError):
+        await send_or_edit(update, context, get_text('messages.cidr_invalid', lang))
+
 async def check_ip_health(ip: str, port: int, timeout: int = 5) -> bool:
     try:
         reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=timeout)
@@ -2966,7 +3346,7 @@ async def gather_all_ips_to_check(config: dict) -> dict:
                     items_to_resolve.append({'value': item.get('value'), 'policy': policy})
 
     for monitor in config.get("standalone_monitors", []):
-        if monitor.get('enabled', True):
+        if monitor.get('enabled', True) and '/' not in str(monitor.get('ip', '')):
             items_to_resolve.append({'value': monitor.get('ip'), 'policy': monitor})
 
     resolve_tasks = [resolve_dns_to_ips(item['value']) for item in items_to_resolve if not is_valid_ip(item['value'])]
@@ -3584,6 +3964,7 @@ async def health_check_job(context: ContextTypes.DEFAULT_TYPE):
 
             for monitor in standalone_monitors:
                 if not monitor.get('enabled', True): continue
+                if '/' in str(monitor.get('ip', '')): continue
 
                 monitor_name = monitor.get("monitor_name")
                 input_addr = monitor.get("ip")
@@ -3650,7 +4031,7 @@ async def health_check_job(context: ContextTypes.DEFAULT_TYPE):
             logger.info("--- [HEALTH CHECK] Finalizing job and saving logs. ---")
             save_monitoring_log(monitoring_log)
             try:
-                await context.application.persistence.flush()
+                await cidr_save_progress(context)
             except Exception as e:
                 logger.error(f"Failed to flush persistence at the end of health check job: {e}")
             logger.info(f"[HEALTH TIMER] total health_check_job time: {time.monotonic() - job_started_at:.1f}s.")
@@ -3675,6 +4056,9 @@ async def manual_health_check_callback(update: Update, context: ContextTypes.DEF
 
         if item_type == 'monitor':
             policy = config['standalone_monitors'][item_index]
+            if '/' in str(policy.get('ip', '')):
+                await cidr_status_callback(update, context, monitor_index=item_index)
+                return
             policy_name = policy.get("monitor_name", "N/A")
             ip = policy.get('ip')
             if ip:
@@ -4676,7 +5060,11 @@ async def monitor_purge_old_ip_logs_callback(update: Update, context: ContextTyp
 
     log = load_monitoring_log()
 
-    new_log = [event for event in log if not (event.get('event_type') == 'IP_STATUS' and event.get('ip') == ip_to_purge)]
+    try:
+        old_hosts = set(cidr_monitor_hosts(ip_to_purge) or [ip_to_purge])
+    except ValueError:
+        old_hosts = {ip_to_purge}
+    new_log = [event for event in log if not (event.get('event_type') == 'IP_STATUS' and event.get('ip') in old_hosts)]
 
     if len(new_log) < len(log):
         save_monitoring_log(new_log)
@@ -4853,11 +5241,18 @@ async def monitor_change_group_execute_callback(update: Update, context: Context
         monitor_index = context.user_data['edit_monitor_index']
 
         config = load_config()
+        monitor = config['standalone_monitors'][monitor_index]
+        if '/' in str(monitor.get('ip', '')):
+            group = config.get('monitoring_groups', {}).get(new_group_name, {})
+            nodes = group.get('nodes') or []
+            if not nodes or not 1 <= int(group.get('threshold', 0)) <= len(set(nodes)):
+                await query.answer(get_text('messages.cidr_invalid', get_user_lang(context)), show_alert=True)
+                return
         config['standalone_monitors'][monitor_index]['monitoring_group'] = new_group_name
         save_config(config)
 
         await query.answer("✅ Monitoring group updated successfully!", show_alert=True)
-    except (IndexError, KeyError):
+    except (IndexError, KeyError, ValueError, TypeError):
         await query.answer(get_text('messages.session_expired_error', get_user_lang(context)), show_alert=True)
         await monitors_menu_callback(update, context)
         return
@@ -4904,6 +5299,17 @@ async def monitor_select_group_callback(update: Update, context: ContextTypes.DE
     monitor_data['enabled'] = True
 
     config = load_config()
+    try:
+        monitor_data['ip'] = cidr_validate_address(monitor_data['ip'], config)
+        if '/' in monitor_data['ip']:
+            group = config.get('monitoring_groups', {}).get(group_name, {})
+            nodes = group.get('nodes') or []
+            if not nodes or not 1 <= int(group.get('threshold', 0)) <= len(set(nodes)):
+                raise ValueError('Invalid CIDR group')
+            monitor_data['cidr_id'] = secrets.token_hex(12)
+    except (ValueError, TypeError):
+        await query.edit_message_text(get_text('messages.cidr_invalid', lang))
+        return
     config.setdefault("standalone_monitors", []).append(monitor_data)
     save_config(config)
 
@@ -5178,13 +5584,16 @@ async def monitors_menu_callback(update: Update, context: ContextTypes.DEFAULT_T
 
             buttons.append([
                 InlineKeyboardButton(get_text('buttons.edit', lang), callback_data=f"monitor_edit|{i}"),
-                InlineKeyboardButton(get_text('buttons.manual_check_short', lang), callback_data=f"manual_check|monitor|{i}"),
+                InlineKeyboardButton(
+                    get_text('buttons.cidr_status' if '/' in str(monitor.get('ip', '')) else 'buttons.manual_check_short', lang),
+                    callback_data=f"cidr_status|{i}|0" if '/' in str(monitor.get('ip', '')) else f"manual_check|monitor|{i}"),
                 InlineKeyboardButton(get_text('buttons.delete', lang), callback_data=f"monitor_delete_confirm|{i}")
             ])
 
     text = get_text('messages.standalone_monitors_menu_header', lang, monitors_list=monitors_list_text)
 
     buttons.append([InlineKeyboardButton(get_text('buttons.add_new_monitor', lang), callback_data="monitor_add_start")])
+    buttons.append([InlineKeyboardButton(get_text('buttons.cidr_settings', lang), callback_data='cidr_settings')])
     buttons.append([InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data="back_to_settings_main")])
 
     await send_or_edit(update, context, text, InlineKeyboardMarkup(buttons))
@@ -6567,7 +6976,12 @@ async def _handle_state_monitor_management(update: Update, context: ContextTypes
             await edit_previous_prompt(text_to_send, InlineKeyboardMarkup(buttons))
 
         elif monitor_add_step == 'ask_ip':
-            context.user_data['new_monitor_data']['ip'] = text
+            try:
+                context.user_data['new_monitor_data']['ip'] = cidr_validate_address(text, load_config() or {})
+            except (ValueError, TypeError):
+                buttons = [[InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data="monitors_menu")]]
+                await edit_previous_prompt(get_text('messages.cidr_invalid', lang), InlineKeyboardMarkup(buttons))
+                return
             context.user_data['monitor_add_step'] = 'ask_port'
             text_to_send = get_text('messages.monitor_ip_saved', lang) + get_text('messages.monitor_ask_port', lang)
             buttons = [[InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data="monitors_menu")]]
@@ -6601,6 +7015,13 @@ async def _handle_state_monitor_management(update: Update, context: ContextTypes
                 context.user_data['monitor_edit_step'] = field
                 return
             value_to_save = int(new_value)
+        elif field == 'ip':
+            try:
+                value_to_save = cidr_validate_address(new_value, load_config() or {}, monitor_index)
+            except (ValueError, TypeError):
+                context.user_data['monitor_edit_step'] = field
+                await update.message.reply_text(get_text('messages.cidr_invalid', lang), parse_mode='HTML')
+                return
         else:
             value_to_save = new_value
 
@@ -7247,7 +7668,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     state = context.user_data.get('state')
 
-    if 'add_policy_step' in context.user_data:
+    if state == 'awaiting_cidr_setting':
+        await _handle_state_cidr_setting(update, context)
+        return
+
+    elif 'add_policy_step' in context.user_data:
         await _handle_state_add_policy_steps(update, context)
         return
 
@@ -9389,10 +9814,12 @@ async def hcloud_create_confirm_callback(update, context):
     if data.get('_account') != account or review.get('nonce') != nonce or time.time() - review.get('created', 0) > 600:
         await hcloud_list_error(update, context, get_text('messages.hcloud_confirmation_expired', lang))
         return
+    # Remove review immediately, while retaining the draft if the API rejects it.
     data.pop('_review', None)
     try:
         types, keys, result = await asyncio.gather(hcloud_get_server_types(token),
                                                  hcloud_get_collection(token, '/ssh_keys', 'ssh_keys'), hcloud_get_pricing(token))
+        # Named system images can exist for both architectures; resolve the matching numeric ID.
         if str(data['image']).isdigit():
             image = await hcloud_get_image(token, data['image'])
         else:
@@ -9543,6 +9970,7 @@ def build_health_interval_menu(lang: str):
             InlineKeyboardButton("1 ساعت", callback_data="health_interval_set|3600")
         ],
         [InlineKeyboardButton("✏️ مقدار دلخواه", callback_data="health_interval_custom_start")],
+        [InlineKeyboardButton(get_text('buttons.cidr_settings', lang), callback_data='cidr_settings')],
         [InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data="back_to_settings_main")]
     ]
     return text, InlineKeyboardMarkup(buttons)
@@ -10009,6 +10437,7 @@ async def show_settings_menu(update: Update, context: ContextTypes.DEFAULT_TYPE,
         [InlineKeyboardButton(get_text('buttons.manage_lb_policies', lang), callback_data="settings_lb_policies")],
         [InlineKeyboardButton(get_text('buttons.monitoring_groups', lang), callback_data="groups_menu")],
         [InlineKeyboardButton("⏱ تنظیم زمان Health Check", callback_data="health_interval_menu")],
+        [InlineKeyboardButton(get_text('buttons.cidr_settings', lang), callback_data='cidr_settings')],
         [InlineKeyboardButton("📦 Export / Import تنظیمات", callback_data="settings_backup_menu")],
         [
             InlineKeyboardButton(get_text('buttons.get_status', lang), callback_data="status_refresh"),
@@ -12345,6 +12774,7 @@ async def post_startup_tasks(application: Application):
     """
     await set_bot_commands(application)
     await clear_monitoring_state_on_startup(application)
+    check_host.restore_rate_limit_state(application.bot_data.get('check_host_rate_limit', {}))
 
     job_queue = application.job_queue
 
@@ -12369,6 +12799,10 @@ async def post_startup_tasks(application: Application):
         health_interval = get_health_check_interval_seconds(load_config() or {})
         job_queue.run_repeating(health_check_job, interval=health_interval, first=15, name="health_check_job")
         logger.info(f"Health check job scheduled every {health_interval} seconds.")
+
+    if not job_queue.get_jobs_by_name('cidr_monitor_job'):
+        job_queue.run_repeating(cidr_monitor_job, interval=get_health_check_interval_seconds(load_config() or {}),
+                                first=30, name='cidr_monitor_job')
 
     if not job_queue.get_jobs_by_name("daily_report_job"):
         report_time = datetime.strptime("04:30", "%H:%M").time()
@@ -12528,6 +12962,9 @@ def main():
     application.add_handler(CallbackQueryHandler(clone_policy_start_callback, pattern="^clone_policy_start\|"))
 
     application.add_handler(CallbackQueryHandler(monitors_menu_callback, pattern="^monitors_menu$"))
+    application.add_handler(CallbackQueryHandler(cidr_status_callback, pattern=r"^cidr_status\|"))
+    application.add_handler(CallbackQueryHandler(cidr_settings_callback, pattern=r'^cidr_settings$'))
+    application.add_handler(CallbackQueryHandler(cidr_setting_callback, pattern=r'^cidr_setting\|'))
     application.add_handler(CallbackQueryHandler(monitor_add_start_callback, pattern="^monitor_add_start$"))
     application.add_handler(CallbackQueryHandler(monitor_delete_confirm_callback, pattern="^monitor_delete_confirm\|"))
     application.add_handler(CallbackQueryHandler(monitor_delete_execute_callback, pattern="^monitor_delete_execute\|"))

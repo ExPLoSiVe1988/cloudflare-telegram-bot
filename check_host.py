@@ -4,12 +4,14 @@ import logging
 import json
 import os
 import random
-from datetime import datetime, timedelta
+import time
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional, List, Tuple
 
 logger = logging.getLogger(__name__)
 
-CHECK_HOST_MODULE_VERSION = "2026-07-16-fast-parallel-forced-v2"
+CHECK_HOST_MODULE_VERSION = "2026-10-09-shared-request-pacing"
 logger.warning(f"Loaded check_host.py version: {CHECK_HOST_MODULE_VERSION}")
 
 API_BASE_URL = "https://check-host.net"
@@ -31,6 +33,85 @@ CHECK_HOST_MIN_COMPLETED = max(1, int(os.getenv("CHECK_HOST_MIN_COMPLETED", "2")
 CHECK_HOST_EARLY_RATIO = min(1.0, max(0.1, float(os.getenv("CHECK_HOST_EARLY_RATIO", "0.6"))))
 
 _CHECK_HOST_SEMAPHORE = asyncio.Semaphore(CHECK_HOST_CONCURRENCY)
+_REQUEST_LOCK = asyncio.Lock()
+_NEXT_REQUEST_AT = 0.0
+_COOLDOWN_UNTIL = 0.0
+_RATE_LIMIT_STREAK = 0
+try:
+    REQUEST_INTERVAL_SECONDS = max(1.0, min(60.0, float(os.getenv('CHECK_HOST_REQUEST_INTERVAL_SECONDS', '1'))))
+except ValueError:
+    REQUEST_INTERVAL_SECONDS = 1.0
+_ADAPTIVE_REQUEST_INTERVAL = REQUEST_INTERVAL_SECONDS
+_SUCCESS_SINCE_RATE_LIMIT = 0
+
+class CheckHostRateLimited(Exception):
+    """The shared client must pause; callers must not treat this as host downtime."""
+
+def rate_limit_remaining():
+    return max(0.0, _COOLDOWN_UNTIL - time.monotonic())
+
+def _retry_after_seconds(value):
+    try:
+        seconds = float(value)
+        if seconds >= 0 and seconds < float('inf'):
+            return seconds
+    except (TypeError, ValueError):
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+def rate_limit_state():
+    return {'until': time.time()+rate_limit_remaining(), 'streak': _RATE_LIMIT_STREAK,
+            'request_interval': _ADAPTIVE_REQUEST_INTERVAL}
+
+def restore_rate_limit_state(state):
+    global _COOLDOWN_UNTIL, _RATE_LIMIT_STREAK, _ADAPTIVE_REQUEST_INTERVAL
+    try:
+        remaining = max(0.0, float(state.get('until', 0))-time.time())
+        if remaining < float('inf'):
+            _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, time.monotonic()+remaining)
+        _RATE_LIMIT_STREAK = max(_RATE_LIMIT_STREAK, min(10, int(state.get('streak', 0))))
+        _ADAPTIVE_REQUEST_INTERVAL = max(REQUEST_INTERVAL_SECONDS,
+                                         min(60.0, float(state.get('request_interval', REQUEST_INTERVAL_SECONDS))))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        pass
+
+async def _api_get(client, url, **kwargs):
+    """One gate for starts, polls and node discovery across all monitoring jobs."""
+    global _NEXT_REQUEST_AT, _COOLDOWN_UNTIL, _RATE_LIMIT_STREAK, _ADAPTIVE_REQUEST_INTERVAL, _SUCCESS_SINCE_RATE_LIMIT
+    async with _REQUEST_LOCK:
+        if rate_limit_remaining():
+            raise CheckHostRateLimited()
+        delay = max(0.0, _NEXT_REQUEST_AT-time.monotonic())
+        if delay:
+            await asyncio.sleep(delay)
+        # An in-flight response may have started a cooldown while this task waited.
+        if rate_limit_remaining():
+            raise CheckHostRateLimited()
+        _NEXT_REQUEST_AT = time.monotonic()+_ADAPTIVE_REQUEST_INTERVAL
+    response = await client.get(url, **kwargs)
+    retry_after = _retry_after_seconds(response.headers.get('Retry-After'))
+    if response.status_code == 429 or (response.status_code == 503 and retry_after is not None):
+        _RATE_LIMIT_STREAK = min(10, _RATE_LIMIT_STREAK+1)
+        _SUCCESS_SINCE_RATE_LIMIT = 0
+        _ADAPTIVE_REQUEST_INTERVAL = min(60.0, _ADAPTIVE_REQUEST_INTERVAL*2)
+        backoff = min(3600, 60 * 2**(_RATE_LIMIT_STREAK-1))
+        wait = max(float(backoff), retry_after or 0)
+        _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, time.monotonic()+wait)
+        logger.warning('Check-Host requested a pause (HTTP %s): %.0fs', response.status_code, wait)
+        raise CheckHostRateLimited()
+    if response.status_code == 200 and not rate_limit_remaining():
+        _SUCCESS_SINCE_RATE_LIMIT += 1
+        if _SUCCESS_SINCE_RATE_LIMIT >= 60:
+            _SUCCESS_SINCE_RATE_LIMIT = 0
+            _RATE_LIMIT_STREAK = max(0, _RATE_LIMIT_STREAK-1)
+            _ADAPTIVE_REQUEST_INTERVAL = max(REQUEST_INTERVAL_SECONDS, _ADAPTIVE_REQUEST_INTERVAL*0.75)
+    return response
 logger.warning(f"Check-Host runtime config: concurrency={CHECK_HOST_CONCURRENCY}, max_wait={CHECK_HOST_MAX_WAIT}s, poll_interval={CHECK_HOST_POLL_INTERVAL}s, retries={CHECK_HOST_MAX_RETRIES}, early_return={CHECK_HOST_EARLY_RETURN}")
 
 async def _fetch_nodes_from_api() -> Optional[Dict[str, Any]]:
@@ -43,7 +124,7 @@ async def _fetch_nodes_from_api() -> Optional[Dict[str, Any]]:
     url = f"{API_BASE_URL}/nodes/hosts"
     try:
         async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            response = await client.get(url, headers=REQUEST_HEADERS)
+            response = await _api_get(client, url, headers=REQUEST_HEADERS)
             response.raise_for_status()
             payload = response.json()
 
@@ -142,7 +223,7 @@ def _summarize_snapshot(snapshot: Optional[Dict[str, Any]], limit: int = 1200) -
         text = repr(snapshot)
     return text[:limit] + ("..." if len(text) > limit else "")
 
-async def perform_check(host: str, port: int, nodes: list) -> Optional[Dict[str, bool]]:
+async def perform_check(host: str, port: int, nodes: list, allow_fallback: bool = True) -> Optional[Dict[str, bool]]:
     """Perform a TCP check with Check-Host.
 
     This version:
@@ -153,10 +234,14 @@ async def perform_check(host: str, port: int, nodes: list) -> Optional[Dict[str,
       - throttles concurrent Check-Host jobs;
       - falls back to Check-Host auto-selected nodes if configured nodes stay pending.
     """
+    if rate_limit_remaining():
+        return None
     async with _CHECK_HOST_SEMAPHORE:
-        return await _perform_check_limited(host, port, nodes)
+        if rate_limit_remaining():
+            return None
+        return await _perform_check_limited(host, port, nodes, allow_fallback=allow_fallback)
 
-async def _perform_check_limited(host: str, port: int, nodes: list) -> Optional[Dict[str, bool]]:
+async def _perform_check_limited(host: str, port: int, nodes: list, allow_fallback: bool = True) -> Optional[Dict[str, bool]]:
     target = f"{host}:{port}"
     requested_nodes = _dedupe(list(nodes or []))
 
@@ -174,7 +259,7 @@ async def _perform_check_limited(host: str, port: int, nodes: list) -> Optional[
     modes: List[Tuple[str, Optional[List[str]]]] = []
     if requested_nodes:
         modes.append(("configured_nodes", requested_nodes))
-    if CHECK_HOST_AUTO_FALLBACK:
+    if CHECK_HOST_AUTO_FALLBACK and allow_fallback:
         modes.append(("auto_nodes", None))
 
     if not modes:
@@ -182,10 +267,12 @@ async def _perform_check_limited(host: str, port: int, nodes: list) -> Optional[
         return None
 
     for mode_name, mode_nodes in modes:
+        if rate_limit_remaining():
+            return None
         result = await _attempt_check_mode(target, mode_name, mode_nodes)
         if result is not None:
             return result
-        if mode_name == "configured_nodes" and CHECK_HOST_AUTO_FALLBACK:
+        if mode_name == "configured_nodes" and CHECK_HOST_AUTO_FALLBACK and allow_fallback:
             logger.warning(f"Configured Check-Host nodes did not produce usable results for {target}; trying auto-selected nodes.")
 
     return None
@@ -208,7 +295,7 @@ async def _attempt_check_mode(target: str, mode_name: str, mode_nodes: Optional[
                     f"(attempt {attempt + 1}/{CHECK_HOST_MAX_RETRIES}, params={params})."
                 )
 
-                response = await client.get(f"{API_BASE_URL}/check-tcp", headers=REQUEST_HEADERS, params=params)
+                response = await _api_get(client, f"{API_BASE_URL}/check-tcp", headers=REQUEST_HEADERS, params=params)
                 response.raise_for_status()
                 initial_data = response.json()
 
@@ -242,7 +329,7 @@ async def _attempt_check_mode(target: str, mode_name: str, mode_nodes: Optional[
                 for _ in range(max(1, CHECK_HOST_MAX_WAIT // CHECK_HOST_POLL_INTERVAL)):
                     await asyncio.sleep(CHECK_HOST_POLL_INTERVAL)
 
-                    result_response = await client.get(result_url, headers=REQUEST_HEADERS, timeout=40.0)
+                    result_response = await _api_get(client, result_url, headers=REQUEST_HEADERS, timeout=40.0)
                     if result_response.status_code != 200:
                         logger.warning(f"Polling {request_id} returned HTTP {result_response.status_code}.")
                         continue
@@ -306,6 +393,8 @@ async def _attempt_check_mode(target: str, mode_name: str, mode_nodes: Optional[
                 logger.warning(f"Check-Host result for {target} had no completed nodes after filtering pending values.")
                 return None
 
+        except CheckHostRateLimited:
+            return None
         except httpx.ReadTimeout:
             logger.warning(f"Attempt {attempt + 1}/{CHECK_HOST_MAX_RETRIES} for {target} failed with ReadTimeout.")
         except httpx.HTTPStatusError as exc:
