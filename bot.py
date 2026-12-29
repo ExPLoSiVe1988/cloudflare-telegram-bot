@@ -13,6 +13,7 @@ import time
 import math
 import hashlib
 import secrets
+import tempfile
 from hcloud_features import CostHistory, valid_number, search_resources, rescale_issue, image_issue
 import check_host
 import copy
@@ -27,13 +28,26 @@ from telegram.ext import (
 )
 from helpers import (
     load_translations,
-    get_text, get_user_lang, load_config, save_config,
-    send_or_edit, escape_html, send_notification
+    send_notification
 )
 HTTP_CLIENT = httpx.AsyncClient(timeout=20.0)
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_FILE = os.path.join(SCRIPT_DIR, "monitoring_log.json")
+
+def atomic_json_save(path, value):
+    directory = os.path.dirname(os.path.abspath(path))
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory, delete=False) as stream:
+        try:
+            json.dump(value, stream, indent=2, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            os.replace(stream.name, path)
+        except Exception:
+            stream.close()
+            os.unlink(stream.name)
+            raise
 
 def load_monitoring_log():
     """Loads the monitoring log from its dedicated JSON file, handling corrupted files."""
@@ -68,8 +82,7 @@ def save_monitoring_log(log_data):
     try:
         config = load_config() or {}
         log_data = compact_monitoring_log(log_data, config)
-        with open(LOG_FILE, 'w', encoding='utf-8') as f:
-            json.dump(log_data, f, indent=2, ensure_ascii=False)
+        atomic_json_save(LOG_FILE, log_data)
     except IOError as e:
         logger.error(f"Could not write to {LOG_FILE}: {e}", exc_info=True)
     except Exception as e:
@@ -85,7 +98,8 @@ def _safe_parse_timestamp(value):
     if not value:
         return None
     try:
-        return datetime.fromisoformat(value)
+        stamp = datetime.fromisoformat(value)
+        return stamp.astimezone().replace(tzinfo=None) if stamp.tzinfo else stamp
     except Exception:
         return None
 
@@ -227,6 +241,11 @@ async def reschedule_health_check_job(application: Application, interval_seconds
         first=first_seconds,
         name="health_check_job"
     )
+    if HETZNER_CLOUD_ACCOUNTS:
+        for job in job_queue.get_jobs_by_name('hcloud_traffic_alerts'):
+            job.schedule_removal()
+        job_queue.run_repeating(hcloud_traffic_job, interval=interval_seconds,
+                                first=first_seconds+10, name='hcloud_traffic_alerts')
     for job in job_queue.get_jobs_by_name('cidr_monitor_job'):
         job.schedule_removal()
     job_queue.run_repeating(cidr_monitor_job, interval=interval_seconds,
@@ -243,7 +262,7 @@ try:
     tz_str = os.getenv("TIMEZONE", "UTC")
     USER_TIMEZONE = ZoneInfo(tz_str)
 except Exception:
-    USER_TIMEZONE = ZoneInfo("UTC")
+    USER_TIMEZONE = timezone.utc
 
 health_check_lock = asyncio.Lock()
 
@@ -353,16 +372,14 @@ async def resolve_dns_to_ips(hostname: str, recursion_depth=0) -> list[str]:
         return []
 
     if is_valid_ip(hostname):
-        return [hostname]
+        return [str(ipaddress.ip_address(hostname))]
 
     try:
         loop = asyncio.get_running_loop()
 
         try:
-            addr_info = await loop.run_in_executor(
-                None, socket.getaddrinfo, hostname, None, socket.AF_INET
-            )
-            ips = sorted(list({info[4][0] for info in addr_info}))
+            addr_info = await loop.getaddrinfo(hostname, None, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM)
+            ips = sorted({info[4][0] for info in addr_info}, key=lambda ip: (':' in ip, ip))
             if ips:
                 logger.info(f"Resolved '{hostname}' to IPs: {ips}")
                 return ips
@@ -524,7 +541,7 @@ def load_config():
             for name, data in config["monitoring_groups"].items():
                 if set(data.get("nodes", [])) == set(nodes) and data.get("threshold") == threshold:
                     return name
-            new_group_name = f"migrated_group_{len(config['monitoring_groups']) + 1}"
+            new_group_name = f"migrated_group_{secrets.token_hex(4)}"
             config["monitoring_groups"][new_group_name] = {"nodes": nodes, "threshold": threshold}
             logger.info(f"Migration: Created new monitoring group '{new_group_name}'.")
             return new_group_name
@@ -569,7 +586,7 @@ def load_config():
                         needs_migration = True
                         new_ip_list.append({
                             "type": "ip",
-                            "value": item.get("ip"),
+                            "value": item.get("value") or item.get("ip"),
                             "weight": item.get("weight", 1),
                             "enabled": item.get("enabled", True)
                         })
@@ -581,6 +598,8 @@ def load_config():
                     migrated = True
                     logger.info(f"Migrated IP structure for policy '{policy.get('policy_name')}' to support hostnames.")
 
+        if ensure_policy_ids(config):
+            migrated = True
         if migrated:
             logger.info("Migration process finished. Saving updated configuration file.")
             save_config(config)
@@ -594,9 +613,25 @@ def load_config():
         logger.error(f"An unexpected error occurred while loading config: {e}", exc_info=True)
         return None
 
+def ensure_policy_ids(config):
+    seen = set()
+    changed = False
+    for key in ('failover_policies', 'load_balancer_policies'):
+        for policy in config.get(key, []):
+            identity = policy.get('policy_id')
+            if not isinstance(identity, str) or not re.fullmatch(r'[0-9a-f]{16}', identity) or identity in seen:
+                identity = policy['policy_id'] = secrets.token_hex(8)
+                changed = True
+            seen.add(identity)
+            pending = policy.get('pending_primary_change')
+            if pending and not pending.get('revision'):
+                pending['revision'] = secrets.token_hex(8)
+                changed = True
+    return changed
+
 def save_config(config_data):
-    with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-        json.dump(config_data, f, indent=2, ensure_ascii=False)
+    ensure_policy_ids(config_data)
+    atomic_json_save(CONFIG_FILE, config_data)
 
 def get_short_name(full_name: str, zone_name: str) -> str:
     return "@" if full_name == zone_name else full_name.removesuffix(f".{zone_name}")
@@ -749,10 +784,10 @@ async def get_dns_records(token: str, zone_id: str):
         res = await api_request(token, "get", url, params={'per_page': 100, 'page': page})
         if not res.get("success"):
             logger.error(f"API request failed for get_dns_records on zone {zone_id}, page {page}.")
-            break
-        data = res.get("result", [])
-        if not data:
-            break
+            return None
+        data = res.get("result")
+        if not isinstance(data, list) or (not data and page < res.get('result_info', {}).get('total_pages', 1)):
+            return None
         all_records.extend(data)
         result_info = res.get('result_info', {})
         if result_info.get('page', 1) >= result_info.get('total_pages', 1):
@@ -760,12 +795,12 @@ async def get_dns_records(token: str, zone_id: str):
         page += 1
         if page > 100:
             logger.warning("get_dns_records exceeded 100 pages, breaking loop.")
-            break
+            return None
     return all_records
 
-async def update_record(token: str, zone_id, rid, rtype, name, content, proxied):
+async def update_record(token: str, zone_id, rid, rtype, name, content, proxied, ttl=1):
     url = f"https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records/{rid}"
-    payload = {"type": rtype, "name": name, "content": content, "ttl": 1, "proxied": proxied}
+    payload = {"type": rtype, "name": name, "content": content, "ttl": ttl, "proxied": proxied}
     return await api_request(token, "put", url, json=payload)
 
 async def delete_record(token: str, zone_id, rid):
@@ -789,6 +824,8 @@ async def arvan_api_request(token: str, method: str, url: str, **kwargs):
         success = data.get("status") is not False
         if success:
             data.setdefault("success", True)
+        else:
+            data["success"] = False
         return data
     except httpx.HTTPStatusError as e:
         try:
@@ -862,19 +899,21 @@ async def arvan_get_dns_records(token: str, domain: str):
     while True:
         res = await arvan_api_request(token, "get", url, params={"per_page": 100, "page": page})
         if res.get("success") is False:
-            logger.error(f"Arvan API request failed for DNS records on {domain}: {res.get('errors', [{}])[0].get('message', 'Unknown error')}")
-            return []
+            logger.error("Arvan DNS listing failed for %s", domain)
+            return None
         data = res.get("data", []) or []
         if isinstance(data, dict):
 
             data = data.get("records") or data.get("dns_records") or data.get("items") or data.get("data") or []
         if not isinstance(data, list):
             logger.warning(f"Unexpected Arvan DNS records payload for {domain}: {type(data).__name__}")
-            data = []
+            return None
         all_records.extend([normalize_arvan_record(r, domain) for r in data if isinstance(r, dict)])
         meta = res.get("meta", {}) or {}
-        if not data or page >= int(meta.get("last_page", page) or page):
+        if page >= int(meta.get("last_page", page) or page):
             break
+        if not data or page >= 100:
+            return None
         page += 1
     return all_records
 
@@ -892,8 +931,8 @@ async def get_provider_zones(provider: str, token: str):
 
 async def get_provider_dns_records(provider: str, token: str, zone_identifier: str):
     if provider == "arvan":
-        return await arvan_get_dns_records(token, zone_identifier)
-    return await get_dns_records(token, zone_identifier)
+        return await arvan_get_dns_records(token, zone_identifier) or []
+    return await get_dns_records(token, zone_identifier) or []
 
 def _arvan_short_record_name(name: str, domain: str) -> str:
     if not name:
@@ -1067,7 +1106,7 @@ async def arvan_delete_record(token: str, domain: str, rid: str):
     url = f"https://napi.arvancloud.ir/cdn/4.0/domains/{domain}/dns-records/{rid}"
     return await arvan_api_request(token, "delete", url)
 
-async def arvan_update_record(token: str, domain: str, record: dict, content: str):
+async def arvan_update_record(token: str, domain: str, record: dict, content: str, policy=None):
     record_id = record.get("id")
     if not record_id:
         return {"success": False, "errors": [{"message": "Missing Arvan DNS record id."}]}
@@ -1081,12 +1120,16 @@ async def arvan_update_record(token: str, domain: str, record: dict, content: st
 
     last_res = None
     for candidate in _arvan_payload_variants(payload, include_ttl_fallback=True):
+        if policy is not None and not policy_is_current(policy):
+            return {"success": False}
         res = await arvan_api_request(token, "put", url, json=candidate)
         last_res = res
         if res.get("success") is not False:
             return res
+        if policy is not None and res.get('status_code') not in (400, 422):
+            return res
 
-    if new_type != old_type:
+    if policy is None and new_type != old_type:
         old_record = dict(record)
         old_record["type"] = old_type
         old_content = record.get("content", "")
@@ -1114,11 +1157,12 @@ async def arvan_set_record_proxy(token: str, domain: str, record: dict, proxied:
     updated["proxied"] = bool(proxied)
     return await arvan_update_record(token, domain, updated, updated.get("content", ""))
 
-async def update_provider_record(provider: str, token: str, zone_identifier: str, record: dict, content: str):
+async def update_provider_record(provider: str, token: str, zone_identifier: str, record: dict, content: str, policy=None):
     if provider == "arvan":
-        return await arvan_update_record(token, zone_identifier, record, content)
+        return await arvan_update_record(token, zone_identifier, record, content, policy=policy)
     return await update_record(
-        token, zone_identifier, record["id"], record["type"], record["name"], content, record.get("proxied", False)
+        token, zone_identifier, record["id"], record["type"], record["name"], content,
+        record.get("proxied", False), record.get("ttl", 1)
     )
 
 async def set_provider_record_proxy(provider: str, token: str, zone_identifier: str, record: dict, proxied: bool):
@@ -1469,120 +1513,221 @@ async def hcloud_wait_action(token, result, timeout=25):
     failed = next((a for a in actions.values() if a.get('status') == 'error'), None)
     if failed:
         return dict(result, success=False, error=(failed.get('error') or {}).get('message') or 'Action failed')
-    return result
+    return dict(result, action=None, next_actions=[], actions=list(actions.values()))
+
+def hcloud_token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+def hcloud_ticket_markup(ticket, item, details=False):
+    lang = item['lang']
+    rows = []
+    if item.get('actions'):
+        label = 'refresh' if details else 'hcloud_action_status'
+        rows.append([InlineKeyboardButton(get_text('buttons.' + label, lang),
+                                          callback_data=f'hcloud_action_status|{ticket}')])
+    rows.append([InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data=item['back'])])
+    return InlineKeyboardMarkup(rows)
+
+def hcloud_ticket_text(ticket, item, details=False):
+    lang = item['lang']
+    state = item['state']
+    body = get_text('messages.hcloud_ticket_' + state, lang, ticket=ticket)
+    if details:
+        for aid, status in item['statuses'].items():
+            label = get_text('messages.hcloud_step_' + status, lang)
+            body += f"\n<code>{escape_html(aid)}</code> · {label}"
+    if state == 'error' and item.get('failure'):
+        body += '\n' + escape_html(item['failure'])
+    return body
+
+async def hcloud_flush(context):
+    """Persist only ticket metadata, never a password or a provider response."""
+    try:
+        await context.application.update_persistence()
+        await context.application.persistence.flush()
+    except Exception:
+        logger.exception('Could not flush Hetzner ticket metadata')
+
+async def hcloud_commit_confirmation(update, context):
+    """Persist consumption before sending a mutation, including after a bot restart."""
+    app = context.application
+    if hasattr(app, 'mark_data_for_update_persistence'):
+        app.mark_data_for_update_persistence(user_ids=[update.effective_user.id])
+    await hcloud_flush(context)
 
 async def hcloud_send_result(update, context, result, text, markup, back='hcloud_servers'):
-    actions = hcloud_actions_from_result(result) if result.get('success') else {}
+    if not result.get('success') and not result.get('uncertain'):
+        await send_or_edit(update, context, text, markup)
+        return
+    actions = hcloud_actions_from_result(result)
     lang = get_user_lang(context)
     token, account = hcloud_account_token(context)
-    pending = []
-    for aid, action in actions.items():
-        status = action.get('status')
-        if status == 'error':
-            text += '\n' + get_text('messages.hcloud_operation_failed', lang, error=escape_html((action.get('error') or {}).get('message', 'Unknown error')))
-        elif status == 'success':
-            text += '\n' + get_text('messages.hcloud_operation_done', lang, action_id=aid)
-        else:
-            pending.append(aid)
-            text += '\n' + get_text('messages.hcloud_operation_running', lang, action_id=aid)
-    if pending:
-        # Keep credentials out of persisted bot_data and out of callback payloads.
-        ticket = secrets.token_hex(6)
-        context.bot_data.setdefault('hcloud_action_tickets', {})[ticket] = {'account': account, 'actions': pending, 'back': back,
-                                                                         'created': time.time(), 'user': update.effective_user.id}
-        rows = list(markup.inline_keyboard) if markup else []
-        rows.insert(0, [InlineKeyboardButton(get_text('buttons.hcloud_action_status', lang), callback_data=f'hcloud_action_status|{ticket}')])
-        markup = InlineKeyboardMarkup(rows)
-        HCLOUD_PENDING_ACTIONS[ticket] = {'account': account, 'token_hash': hashlib.sha256(token.encode()).hexdigest(),
-                                         'actions': pending, 'back': back, 'chat': update.effective_chat.id, 'lang': lang,
-                                         'started': time.time(), 'next_poll': time.time() + 15, 'attempts': 0}
-        context.bot_data['hcloud_action_tickets'][ticket]['tracking'] = dict(HCLOUD_PENDING_ACTIONS[ticket])
-        context.bot_data['hcloud_action_tickets'][ticket]['token_hash'] = hashlib.sha256(token.encode()).hexdigest()
-    await send_or_edit(update, context, text, markup)
-
-async def hcloud_action_status_callback(update, context):
-    await hcloud_answer(update)
-    ticket = update.callback_query.data.split('|', 1)[1]
-    item = (context.bot_data.get('hcloud_action_tickets') or {}).get(ticket)
-    lang = get_user_lang(context)
-    token, _ = hcloud_account_token(context)
-    if (not item or item.get('user') != update.effective_user.id or item.get('account') != context.user_data.get('hcloud_account')
-            or not token or item.get('token_hash') != hashlib.sha256(token.encode()).hexdigest()):
-        await hcloud_list_error(update, context, get_text('messages.hcloud_confirmation_expired', lang))
+    if not token:
         return
-    token, _ = hcloud_account_token(context)
-    lines = []
-    for aid in item['actions']:
+    token_hash = hcloud_token_hash(token)
+    tickets = context.bot_data.setdefault('hcloud_action_tickets', {})
+    for saved in tickets.values():
+        if (actions and saved.get('account') == account and saved.get('token_hash') == token_hash
+                and set(actions).intersection(saved.get('actions', []))):
+            return
+    ticket = secrets.token_hex(6)
+    statuses = {aid: action.get('status') if action.get('status') in ('success', 'error') else 'running'
+                for aid, action in actions.items()}
+    failed = next((action for action in actions.values() if action.get('status') == 'error'), None)
+    if result.get('uncertain'):
+        state = 'unknown'
+    elif any(value == 'running' for value in statuses.values()):
+        state = 'running'
+    elif failed or result.get('reset_warning'):
+        state = 'error'
+    else:
+        state = 'success'
+    now = time.time()
+    query = update.callback_query
+    buttons = markup.inline_keyboard if markup else []
+    if buttons and buttons[-1] and getattr(buttons[-1][0], 'callback_data', None):
+        back = buttons[-1][0].callback_data
+    item = {'account': account, 'token_hash': token_hash, 'actions': list(actions),
+            'statuses': statuses, 'state': state, 'created': now, 'next_poll': now + 15,
+            'attempts': 0, 'user': update.effective_user.id, 'chat': update.effective_chat.id,
+            'message_id': getattr(query.message, 'message_id', None), 'lang': lang, 'back': back,
+            'tracking_done': state != 'running', 'failure': result.get('reset_warning') or
+            ((failed or {}).get('error') or {}).get('message', '')}
+    tickets[ticket] = item
+    body = hcloud_ticket_text(ticket, item)
+    if not result.get('uncertain') and state != 'error':
+        if result.get('root_password') or (result.get('raw') or {}).get('root_password'):
+            item['sensitive'] = True
+            HCLOUD_PENDING_ACTIONS[ticket] = text
+        else:
+            item['summary'] = text
+        body = text + '\n\n' + body
+    try:
+        await query.edit_message_text(body, parse_mode='HTML', reply_markup=hcloud_ticket_markup(ticket, item))
+    except error.TelegramError as exc:
+        logger.warning('Hetzner result edit failed: %s', exc)
+        if isinstance(exc, error.BadRequest) and 'not modified' not in str(exc).lower():
+            sent = await context.bot.send_message(chat_id=item['chat'], text=body, parse_mode='HTML',
+                                                  reply_markup=hcloud_ticket_markup(ticket, item))
+            item['message_id'] = sent.message_id
+    finally:
+        await hcloud_flush(context)
+
+def hcloud_upgrade_ticket(item):
+    if 'statuses' in item:
+        return
+    tracking = item.get('tracking') or {}
+    for key in ('chat', 'lang', 'attempts', 'next_poll', 'token_hash'):
+        if key in tracking:
+            item.setdefault(key, tracking[key])
+    item.setdefault('lang', 'fa')
+    item.setdefault('attempts', 0)
+    item.setdefault('next_poll', 0)
+    item['statuses'] = {aid: 'running' for aid in item.get('actions', [])}
+    item['state'] = 'unknown' if item.get('tracking_done') else 'running'
+
+async def hcloud_poll_ticket(context, ticket, item, token, manual=False):
+    if item.get('tracking_done') and item['state'] in ('success', 'error'):
+        return
+    if not manual and (item.get('tracking_done') or time.time() < item['next_poll']):
+        return
+    now = time.time()
+    if manual and now - item.get('last_poll', 0) < 3:
+        return
+    item['last_poll'] = now
+    statuses = item['statuses']
+    unavailable = False
+    for aid, status in list(statuses.items()):
+        if status in ('success', 'error'):
+            continue
         result = await hcloud_api_request(token, 'get', f'/actions/{aid}')
         action = result.get('action') or {}
-        if not result.get('success'):
-            lines.append(get_text('messages.hcloud_operation_failed', lang, error=escape_html(result.get('error', 'Unknown error'))))
-        elif action.get('status') == 'success':
-            lines.append(get_text('messages.hcloud_operation_done', lang, action_id=aid))
-        elif action.get('status') == 'error':
-            lines.append(get_text('messages.hcloud_operation_failed', lang, error=escape_html((action.get('error') or {}).get('message', 'Unknown error'))))
-        else:
-            lines.append(get_text('messages.hcloud_operation_running', lang, action_id=aid))
-    await send_or_edit(update, context, '\n'.join(lines), InlineKeyboardMarkup([
-        [InlineKeyboardButton(get_text('buttons.refresh', lang), callback_data=f'hcloud_action_status|{ticket}')],
-        [InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data=item['back'])]]))
+        if not result.get('success') or action.get('status') not in ('running', 'success', 'error'):
+            unavailable = True
+            continue
+        statuses[aid] = action['status']
+        if action['status'] == 'error':
+            item['failure'] = (action.get('error') or {}).get('message', 'Unknown error')
+    done = bool(statuses) and all(status in ('success', 'error') for status in statuses.values())
+    if done:
+        item['state'] = 'error' if 'error' in statuses.values() or item.get('failure') else 'success'
+        item['tracking_done'] = True
+    elif now - item['created'] >= 3600:
+        item.update(state='timeout', tracking_done=True)
+    else:
+        item['state'] = 'unknown' if unavailable else 'running'
+        item['attempts'] += 1
+        item['next_poll'] = now + min(15 * 2 ** min(item['attempts'] // 4, 4), 240)
+    if item.get('tracking_done'):
+        item.pop('tracking', None)
+        await hcloud_flush(context)
+    if done:
+        try:
+            await hcloud_sync_costs(token, item['account'])
+        except (RuntimeError, ValueError, OSError):
+            logger.exception('Hetzner cost refresh failed after action')
+
+async def hcloud_action_status_callback(update, context):
+    ticket = update.callback_query.data.split('|', 1)[1]
+    async with HCLOUD_ACTION_LOCK:
+        item = context.bot_data.get('hcloud_action_tickets', {}).get(ticket)
+        token, account = hcloud_account_token(context)
+        if (not item or not token or item.get('user') != update.effective_user.id
+                or item.get('account') != account or item.get('token_hash') != hcloud_token_hash(token)):
+            await update.callback_query.answer(get_text('messages.hcloud_confirmation_expired', get_user_lang(context)), show_alert=True)
+            return
+        hcloud_upgrade_ticket(item)
+        if item.get('sensitive') and ticket not in HCLOUD_PENDING_ACTIONS:
+            await hcloud_poll_ticket(context, ticket, item, token, manual=True)
+            body = hcloud_ticket_text(ticket, item, details=True)
+            await update.callback_query.answer(re.sub(r'<[^>]+>', '', body)[:200], show_alert=True)
+            return
+        await hcloud_answer(update)
+        await hcloud_poll_ticket(context, ticket, item, token, manual=True)
+        item['details'] = True
+        item['message_id'] = update.callback_query.message.message_id
+        body = hcloud_ticket_text(ticket, item, details=True)
+        original = HCLOUD_PENDING_ACTIONS.get(ticket) or item.get('summary')
+        if original:
+            body = original + '\n\n' + body
+        try:
+            await update.callback_query.edit_message_text(body, parse_mode='HTML',
+                reply_markup=hcloud_ticket_markup(ticket, item, details=True))
+        except error.TelegramError as exc:
+            logger.warning('Hetzner status edit failed: %s', exc)
+        await hcloud_flush(context)
 
 async def hcloud_action_tracking_job(context):
     async with HCLOUD_ACTION_LOCK:
         tickets = context.bot_data.get('hcloud_action_tickets') or {}
-        for ticket, saved in tickets.items():
-            if saved.get('tracking') and not saved.get('tracking_done') and ticket not in HCLOUD_PENDING_ACTIONS:
-                HCLOUD_PENDING_ACTIONS[ticket] = dict(saved['tracking'])
-        for ticket, item in list(HCLOUD_PENDING_ACTIONS.items()):
-            if time.time() < item['next_poll']:
-                continue
-            token = HETZNER_CLOUD_ACCOUNTS.get(item['account'])
-            if not token or hashlib.sha256(token.encode()).hexdigest() != item['token_hash']:
-                HCLOUD_PENDING_ACTIONS.pop(ticket, None)
-                if ticket in tickets:
-                    tickets[ticket]['tracking_done'] = True
-                continue
-            statuses = []
-            failed_fetch = False
-            for aid in item['actions']:
-                response = await hcloud_api_request(token, 'get', f'/actions/{aid}')
-                if not response.get('success'):
-                    failed_fetch = True
-                    break
-                statuses.append(response.get('action') or {})
-            done = not failed_fetch and all(a.get('status') in ('success', 'error') for a in statuses)
-            if done or time.time() - item['started'] >= 3600:
-                lang = item['lang']
-                if done:
-                    failures = [a for a in statuses if a.get('status') == 'error']
-                    if failures:
-                        text = get_text('messages.hcloud_operation_failed', lang, error=escape_html('; '.join((a.get('error') or {}).get('message', 'Unknown error') for a in failures)))
-                    else:
-                        text = get_text('messages.hcloud_operation_done', lang, action_id=', '.join(item['actions']))
-                else:
-                    text = get_text('messages.hcloud_operation_tracking_timeout', lang)
-                try:
-                    await context.bot.send_message(chat_id=item['chat'], text=text, parse_mode='HTML', reply_markup=InlineKeyboardMarkup([
-                        [InlineKeyboardButton(get_text('buttons.hcloud_action_status', lang), callback_data=f'hcloud_action_status|{ticket}')]]))
-                except error.TelegramError as exc:
-                    logger.warning('Hetzner action notification failed: %s', exc)
-                HCLOUD_PENDING_ACTIONS.pop(ticket, None)
-                if ticket in tickets:
-                    tickets[ticket]['tracking_done'] = True
-                if done:
-                    try:
-                        await hcloud_sync_costs(token, item['account'])
-                    except (RuntimeError, OSError, ValueError) as exc:
-                        logger.warning('Hetzner cost refresh after action failed: %s', exc)
-            else:
-                item['attempts'] += 1
-                item['next_poll'] = time.time() + min(15 * (2 ** min(item['attempts'] // 4, 4)), 240)
-                if ticket in tickets:
-                    tickets[ticket]['tracking'] = dict(item)
-        tickets = context.bot_data.get('hcloud_action_tickets') or {}
-        for ticket in list(tickets):
-            if time.time() - tickets[ticket].get('created', 0) > 7 * 86400:
+        for ticket, item in list(tickets.items()):
+            if time.time() - item.get('created', 0) > 7 * 86400:
                 tickets.pop(ticket, None)
+                HCLOUD_PENDING_ACTIONS.pop(ticket, None)
+                continue
+            if item.get('tracking_done'):
+                continue
+            hcloud_upgrade_ticket(item)
+            token = HETZNER_CLOUD_ACCOUNTS.get(item['account'])
+            if not token or hcloud_token_hash(token) != item.get('token_hash'):
+                item.update(state='unknown', tracking_done=True)
+                HCLOUD_PENDING_ACTIONS.pop(ticket, None)
+                continue
+            try:
+                await hcloud_poll_ticket(context, ticket, item, token)
+                if not item.get('tracking_done'):
+                    continue
+                text = hcloud_ticket_text(ticket, item, item.get('details', False))
+                original = HCLOUD_PENDING_ACTIONS.get(ticket) or item.get('summary')
+                if item.get('sensitive') and not original:
+                    continue
+                if original:
+                    text = original + '\n\n' + text
+                if item.get('message_id'):
+                    await context.bot.edit_message_text(chat_id=item['chat'], message_id=item['message_id'],
+                        text=text, parse_mode='HTML', reply_markup=hcloud_ticket_markup(ticket, item))
+            except Exception:
+                logger.exception('Hetzner tracking failed for ticket %s', ticket)
 
 async def hcloud_purchase_preview(update, context, kind, ip_type, location, server_id=None):
     await hcloud_answer(update)
@@ -1611,7 +1756,7 @@ async def hcloud_purchase_preview(update, context, kind, ip_type, location, serv
         await hcloud_list_error(update, context, get_text('messages.hcloud_price_unavailable', lang), back)
         return
     nonce = secrets.token_hex(8)
-    context.user_data['hcloud_purchase'] = {'nonce': nonce, 'account': account, 'kind': kind, 'type': ip_type,
+    context.user_data['hcloud_purchase'] = {'nonce': nonce, 'account': account, 'token_hash': hcloud_token_hash(token), 'kind': kind, 'type': ip_type,
                                            'location': location, 'server': server_id, 'rate': rate, 'created': time.time(), 'back': back}
     currency = pricing.get('currency') or 'EUR'
     text = get_text('messages.hcloud_purchase_review', lang, kind=kind, ip_type=ip_type.upper(), location=escape_html(hcloud_location_text(loc)),
@@ -1626,11 +1771,11 @@ async def hcloud_buy_ip_callback(update, context):
     lang = get_user_lang(context)
     token, account = hcloud_account_token(context)
     pending = context.user_data.get('hcloud_purchase') or {}
-    if pending.get('nonce') != nonce or pending.get('account') != account or time.time() - pending.get('created', 0) > 600:
-        await hcloud_list_error(update, context, get_text('messages.hcloud_confirmation_expired', lang))
+    if (not token or pending.get('token_hash') != hcloud_token_hash(token) or pending.get('nonce') != nonce
+            or pending.get('account') != account or time.time() - pending.get('created', 0) > 600):
         return
-    # Consume before the first await: parallel double-clicks cannot both issue POST.
     context.user_data.pop('hcloud_purchase', None)
+    await hcloud_commit_confirmation(update, context)
     result = await hcloud_get_pricing(token)
     pricing = result.get('pricing') or {}
     entry = hcloud_ip_price_entry({'type': pending['type'], 'location': {'name': pending['location']}}, pending['kind'], pricing)
@@ -1655,10 +1800,11 @@ async def hcloud_buy_ip_callback(update, context):
         key = 'messages.hcloud_create_fip_success'
     if res.get('success'):
         text = get_text(key, lang, ip=escape_html(item.get('ip', '-')), ip_type=pending['type'], location=escape_html(pending['location']))
-        try:
-            await hcloud_sync_costs(token, account)
-        except (RuntimeError, OSError, ValueError) as exc:
-            logger.warning('Cost capture after IP creation failed: %s', exc)
+        if not hcloud_actions_from_result(res):
+            try:
+                await hcloud_sync_costs(token, account)
+            except (RuntimeError, OSError, ValueError) as exc:
+                logger.warning('Cost capture after IP creation failed: %s', exc)
     else:
         text = get_text('messages.hcloud_create_failed', lang, error=escape_html(res.get('error', 'Unknown error')))
     await hcloud_send_result(update, context, res, text, InlineKeyboardMarkup([
@@ -1730,7 +1876,8 @@ async def hcloud_restore_preview_callback(update, context):
         await hcloud_list_error(update, context, get_text(f'messages.{issue}', lang), f'hcloud_recovery|{sid}')
         return
     nonce = secrets.token_hex(8)
-    context.user_data['hcloud_restore_pending'] = {'nonce': nonce, 'account': account, 'server': sid, 'image': image_id, 'created': time.time()}
+    context.user_data['hcloud_restore_pending'] = {'nonce': nonce, 'account': account, 'token_hash': hcloud_token_hash(token),
+                                                  'server': sid, 'image': image_id, 'created': time.time()}
     await send_or_edit(update, context, get_text('messages.hcloud_restore_confirm', lang, server=escape_html(server.get('name', sid)),
                        image=escape_html(image.get('description') or image_id)), InlineKeyboardMarkup([
         [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f'hcloud_restore_apply|{nonce}')],
@@ -1742,10 +1889,11 @@ async def hcloud_restore_apply_callback(update, context):
     nonce = update.callback_query.data.split('|')[1]
     token, account = hcloud_account_token(context)
     pending = context.user_data.get('hcloud_restore_pending') or {}
-    if pending.get('nonce') != nonce or pending.get('account') != account or time.time() - pending.get('created', 0) > 600:
-        await hcloud_list_error(update, context, get_text('messages.hcloud_confirmation_expired', lang))
+    if (not token or pending.get('token_hash') != hcloud_token_hash(token) or pending.get('nonce') != nonce
+            or pending.get('account') != account or time.time() - pending.get('created', 0) > 600):
         return
     context.user_data.pop('hcloud_restore_pending', None)
+    await hcloud_commit_confirmation(update, context)
     sid, image_id = pending['server'], pending['image']
     _, _, issue = await hcloud_restore_check(token, sid, image_id)
     if issue:
@@ -1834,7 +1982,8 @@ async def hcloud_create_review_callback(update, context):
     if all(value is None for value in hcloud_rate(entry).values()):
         await hcloud_list_error(update, context, get_text('messages.hcloud_price_unavailable', lang))
         return
-    data['_review'] = {'nonce': secrets.token_hex(8), 'created': time.time(), 'rate': hcloud_rate(entry)}
+    data['_review'] = {'nonce': secrets.token_hex(8), 'created': time.time(), 'rate': hcloud_rate(entry),
+                       'token_hash': hcloud_token_hash(token)}
     text = get_text('messages.hcloud_create_review', lang, name=escape_html(data['name']), server_type=escape_html(data['server_type']),
                     image=escape_html(data['image']), location=escape_html(data['location']))
     text += '\n' + get_text('messages.hcloud_create_keys_review', lang, keys=escape_html(', '.join(data.get('ssh_keys') or []) or '-'),
@@ -1862,7 +2011,6 @@ async def hcloud_api_request(token: str, method: str, endpoint: str, **kwargs):
         r.raise_for_status()
         data = r.json() if r.content else {}
         data["success"] = True
-        # Synchronous deletions have no Action to trigger a later history refresh.
         if method.lower() == 'delete' and not hcloud_actions_from_result(data):
             account = next((name for name, value in HETZNER_CLOUD_ACCOUNTS.items() if value == token), None)
             if account:
@@ -1878,9 +2026,10 @@ async def hcloud_api_request(token: str, method: str, endpoint: str, **kwargs):
             data = {"error": {"message": e.response.text or f"HTTP Error: {e.response.status_code}"}}
         err = data.get("error") or {}
         message = err.get("message") or data.get("message") or f"HTTP Error: {e.response.status_code}"
-        return {"success": False, "status_code": e.response.status_code, "error": message, "raw": data}
+        return {"success": False, "status_code": e.response.status_code, "error": message, "raw": data,
+                "uncertain": method.lower() != 'get' and e.response.status_code >= 500}
     except (httpx.RequestError, json.JSONDecodeError) as e:
-        return {"success": False, "error": str(e)}
+        return {"success": False, "error": str(e), "uncertain": method.lower() != 'get'}
 
 async def hcloud_get_servers(token: str, raise_on_error: bool = False):
     servers, page = [], 1
@@ -2297,10 +2446,16 @@ async def hcloud_validate_assignment(update, context, kind: str, ip_id: str, ser
 
 async def hcloud_ip_delete_flow(update, context, kind: str, confirm: bool):
     query = update.callback_query
-    await query.answer()
+    if confirm:
+        await query.answer()
+        data = query.data
+    else:
+        data = await hcloud_consume_confirmation(update, context)
+        if not data:
+            return
     lang = get_user_lang(context)
     token, account = hcloud_account_token(context)
-    ip_id = query.data.split('|', 1)[1]
+    ip_id = data.split('|', 1)[1]
     prefix = 'hcloud_primary' if kind == 'primary' else 'hcloud_fip'
     detail = f'hcloud_primary_ip|{ip_id}' if kind == 'primary' else f'hcloud_fip|{ip_id}'
     listing = 'hcloud_primary_ips' if kind == 'primary' else 'hcloud_fips'
@@ -2315,12 +2470,10 @@ async def hcloud_ip_delete_flow(update, context, kind: str, confirm: bool):
     elif (item.get('assignee_id') is not None if kind == 'primary' else bool(item.get('server'))):
         text = get_text('messages.hcloud_ip_delete_assigned', lang)
     elif confirm:
-        context.user_data['hcloud_ip_delete_pending'] = (account, kind, ip_id)
         text = get_text('messages.hcloud_ip_delete_confirm', lang,
                         ip=escape_html(item.get('ip', '-')), ip_type=escape_html(item.get('type', '-')))
-        buttons.insert(0, [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f'{prefix}_delete|{ip_id}')])
-    elif context.user_data.pop('hcloud_ip_delete_pending', None) != (account, kind, ip_id):
-        text = get_text('messages.hcloud_ip_delete_confirmation_required', lang)
+        buttons.insert(0, [InlineKeyboardButton(get_text('buttons.confirm_action', lang),
+            callback_data=hcloud_confirmation(context, f'{prefix}_delete|{ip_id}'))])
     else:
         resource = 'primary_ips' if kind == 'primary' else 'floating_ips'
         res = await hcloud_api_request(token, 'delete', f'/{resource}/{ip_id}')
@@ -2712,6 +2865,11 @@ def hcloud_action_label(action: str, lang: str) -> str:
     }
     return labels.get(action, action)
 
+async def hcloud_traffic_job(context):
+    config = load_config()
+    if config and config.get('notifications', {}).get('enabled', True):
+        await hcloud_check_traffic_alerts(context, config)
+
 async def hcloud_check_traffic_alerts(context, config):
     settings = config.setdefault('hcloud_traffic_alerts', {'enabled': True, 'quota_tb': 20, 'threshold_percent': 85, 'notified': {}})
     outgoing_settings = config.setdefault('hcloud_outgoing_alerts', {'enabled': True, 'threshold_percent': 85, 'notified': {}})
@@ -2751,7 +2909,6 @@ async def hcloud_check_traffic_alerts(context, config):
                 notified[key] = True
                 changed = True
     if changed:
-        # Merge only this alert state into the latest config, preserving concurrent admin edits.
         latest = load_config()
         if latest is not None:
             for name, alert in [('hcloud_traffic_alerts', settings), ('hcloud_outgoing_alerts', outgoing_settings)]:
@@ -2759,155 +2916,504 @@ async def hcloud_check_traffic_alerts(context, config):
                 latest[name]['notified'] = {key: value for key, value in latest[name]['notified'].items() if key.startswith(month + ':')}
             save_config(latest)
 
-async def switch_dns_ip(context: ContextTypes.DEFAULT_TYPE, policy: dict, to_ip: str) -> int:
-    policy_name = policy.get('policy_name', 'Unnamed Policy')
-    provider = get_policy_provider(policy)
-    logger.info(f"DNS SWITCH: For policy '{policy_name}' via {get_provider_label(provider)}, ensuring records point to '{to_ip}'.")
+def policy_zone(policy):
+    return get_policy_provider(policy), policy.get('account_nickname'), policy.get('zone_name')
 
-    account_nickname = policy.get('account_nickname')
-    token = get_account_token(provider, account_nickname)
-    if not token:
-        logger.error(f"DNS SWITCH FAILED for '{policy_name}': No {get_provider_label(provider)} token for account '{account_nickname}'.")
-        return 0
+def policy_targets(policy):
+    return {(policy_zone(policy), name) for name in policy.get('record_names', [])}
 
-    zone_name = policy.get('zone_name')
-    if not zone_name:
-        logger.error(f"DNS SWITCH FAILED for '{policy_name}': Missing zone/domain name.")
-        return 0
+def policy_version(policy):
+    pending = policy.get('pending_primary_change') or {}
+    return (policy.get('policy_id'), pending.get('revision'), policy.get('primary_ip'),
+            policy_zone(policy), tuple(policy.get('record_names', [])), policy.get('check_port'),
+            tuple(policy.get('backup_ips', [])), policy.get('primary_monitoring_group'),
+            policy.get('backup_monitoring_group'), policy.get('monitoring_group'),
+            policy.get('auto_failback', True), policy.get('failback_minutes'), policy.get('failover_minutes'),
+            policy.get('ips'), policy.get('rotation_algorithm'), policy.get('record_ids'),
+            policy.get('rotation_min_hours'), policy.get('rotation_max_hours'),
+            policy.get('check_type'), policy.get('pending_primary_change'))
 
-    zone_identifier = zone_name
-    if provider == 'cloudflare':
-        zones = await get_all_zones(token)
-        zone_identifier = next((z['id'] for z in zones if z['name'] == zone_name), None)
-        if not zone_identifier:
-            logger.error(f"DNS SWITCH FAILED for '{policy_name}': Could not find zone_id for '{zone_name}'.")
-            return 0
+def policy_position(config, kind, identity):
+    key = 'load_balancer_policies' if kind == 'lb' else 'failover_policies'
+    items = (config or {}).get(key, [])
+    for index, item in enumerate(items):
+        if item.get('policy_id') == identity:
+            return index
+    raise IndexError(identity)
 
-    all_records = await get_provider_dns_records(provider, token, zone_identifier)
-    success_count = 0
-    records_to_update = policy.get('record_names', [])
+def select_policy(context, query, config, kind):
+    key = 'load_balancer_policies' if kind == 'lb' else 'failover_policies'
+    data = getattr(query, 'data', '') or ''
+    parts = data.split('|')
+    if parts[0] in (kind + '_policy_view', kind + '_policy_edit', kind + '_policy_toggle',
+                    'failover_policy_toggle_failback', 'toggle_maintenance'):
+        identity = parts[-1]
+    else:
+        identity = context.user_data.get('edit_policy_id')
+    if not identity:
+        raise IndexError('No selected policy')
+    index = policy_position(config, kind, identity)
+    context.user_data['edit_policy_id'] = config[key][index]['policy_id']
+    context.user_data['edit_policy_index'] = index
+    context.user_data['editing_policy_type'] = kind
+    for field in ('is_editing_policy_records', 'policy_all_records', 'policy_selected_records',
+                  'current_selection_zone', 'record_selection_purpose'):
+        context.user_data.pop(field, None)
+    context.user_data.pop('edit_policy_field', None)
+    context.user_data.pop('edit_field_policy_id', None)
+    return index
 
-    for record in all_records:
-        short_name = get_short_name(record['name'], zone_name)
-        if short_name in records_to_update and record.get('content') != to_ip:
-            logger.info(f"DNS SWITCH: Updating {get_provider_label(provider)} record '{record['name']}' from '{record.get('content')}' to '{to_ip}'...")
-            res = await update_provider_record(provider, token, zone_identifier, record, to_ip)
-            if res.get("success") is not False:
-                logger.info(f"SUCCESS: Record '{record['name']}' updated.")
-                success_count += 1
-            else:
-                error_msg = res.get('errors', [{}])[0].get('message', 'Unknown error')
-                logger.error(f"DNS SWITCH FAILED for '{record['name']}'. Reason: {error_msg}")
+def find_policy(config, identity):
+    for key in ('failover_policies', 'load_balancer_policies'):
+        for item in (config or {}).get(key, []):
+            if item.get('policy_id') == identity:
+                return item
+    return None
 
-    if success_count > 0 and provider == 'cloudflare':
-        await clear_zone_cache_for_all_users(context.application.persistence, zone_identifier)
+def current_policy(policy):
+    config = load_config()
+    live = find_policy(config, policy.get('policy_id'))
+    if (not live or not live.get('enabled', True) or live.get('maintenance_mode')
+            or policy_version(policy) != policy_version(live)):
+        return None, None
+    return config, live
 
-    return success_count
+def policy_is_current(policy):
+    return current_policy(policy)[1] is not None
 
-async def get_policy_current_dns_ip(policy: dict) -> str | None:
-    provider = get_policy_provider(policy)
-    account_nickname = policy.get('account_nickname')
-    token = get_account_token(provider, account_nickname)
-    zone_name = policy.get('zone_name')
-    record_names = policy.get('record_names', [])
-
-    if not all([token, zone_name, record_names]):
+def selected_dns_records(policy, records, target_ip):
+    """Match only the selected address family, and never guess between duplicate names."""
+    if records is None or not is_valid_ip(target_ip):
         return None
-
-    zone_identifier = zone_name
-    if provider == 'cloudflare':
-        zones = await get_all_zones(token)
-        zone_identifier = next((z['id'] for z in zones if z['name'] == zone_name), None)
-        if not zone_identifier:
-            return None
-
-    all_dns_records = await get_provider_dns_records(provider, token, zone_identifier)
-    if all_dns_records is None:
-        return None
-
-    actual_record = next((r for r in all_dns_records if get_short_name(r['name'], zone_name) in record_names), None)
-    return actual_record.get('content') if actual_record else None
-
-async def get_policy_dns_sync_status(policy: dict, expected_ip: str) -> dict:
-    """Checks every DNS record selected by a policy against the expected IP."""
-    provider = get_policy_provider(policy)
-    account_nickname = policy.get('account_nickname')
-    token = get_account_token(provider, account_nickname)
-    zone_name = policy.get('zone_name')
-    expected_names = {str(name) for name in policy.get('record_names', []) if name}
-
-    if not all([token, zone_name, expected_names, expected_ip]):
-        return {
-            "success": False,
-            "error": "incomplete_policy",
-            "total_records": 0,
-            "mismatched_records": [],
-            "missing_record_names": sorted(expected_names),
-        }
-
-    zone_identifier = zone_name
-    if provider == 'cloudflare':
-        zones = await get_all_zones(token)
-        zone_identifier = next((z['id'] for z in zones if z['name'] == zone_name), None)
-        if not zone_identifier:
-            return {
-                "success": False,
-                "error": "zone_not_found",
-                "total_records": 0,
-                "mismatched_records": [],
-                "missing_record_names": sorted(expected_names),
-            }
-
-    all_dns_records = await get_provider_dns_records(provider, token, zone_identifier)
-    if all_dns_records is None:
-        return {
-            "success": False,
-            "error": "records_unavailable",
-            "total_records": 0,
-            "mismatched_records": [],
-            "missing_record_names": sorted(expected_names),
-        }
-
-    selected_records = [
-        record for record in all_dns_records
-        if get_short_name(record.get('name', ''), zone_name) in expected_names
-    ]
-    found_names = {
-        get_short_name(record.get('name', ''), zone_name)
-        for record in selected_records
-    }
-    missing_names = sorted(expected_names - found_names)
-    mismatched_records = [
-        record.get('name', '?')
-        for record in selected_records
-        if record.get('content') != expected_ip
-    ]
-
-    return {
-        "success": bool(selected_records) and not missing_names and not mismatched_records,
-        "error": None,
-        "total_records": len(selected_records),
-        "mismatched_records": mismatched_records,
-        "missing_record_names": missing_names,
-    }
-
-def clear_pending_primary_change(policy_name: str, expected_ip: str) -> bool:
-    """Clears a completed pending change without overwriting newer config edits."""
-    latest_config = load_config()
-    if not latest_config:
-        return False
-
-    for latest_policy in latest_config.get('failover_policies', []):
-        if latest_policy.get('policy_name') != policy_name:
+    zone = policy['zone_name']
+    family = 'AAAA' if ':' in target_ip else 'A'
+    names = set(policy.get('record_names', []))
+    bindings = policy.get('record_ids', {})
+    matches = {}
+    for record in records:
+        name = get_short_name(record.get('name', ''), zone)
+        if name not in names or record.get('type', '').upper() != family:
             continue
-        pending = latest_policy.get('pending_primary_change') or {}
-        if latest_policy.get('primary_ip') != expected_ip or pending.get('to_ip') != expected_ip:
-            return False
-        latest_policy.pop('pending_primary_change', None)
-        save_config(latest_config)
-        return True
+        if not record.get('id') or name in matches:
+            return None
+        if bindings and str(record['id']) != str(bindings.get(name)):
+            return None
+        if get_policy_provider(policy) == 'arvan':
+            raw = record.get('raw') or {}
+            values = raw.get('value') or raw.get('values')
+            if isinstance(values, list) and len(values) > 1:
+                return None
+        matches[name] = record
+    return matches if names and matches.keys() == names else None
 
-    return False
+def normalized_address(value):
+    return str(ipaddress.ip_address(value)) if is_valid_ip(value) else value
+
+_zone_generation = {}
+
+class DNSCycle:
+    """Reuse a zone listing within a pass. A write always requires a fresh readback."""
+    def __init__(self):
+        self.zones = {}
+        self.records = {}
+        self.generations = {}
+
+    async def read(self, policy, ip, refresh=False):
+        provider, account, zone = policy_zone(policy)
+        token = get_account_token(provider, account)
+        if not token or not zone:
+            return None
+        if provider == 'cloudflare':
+            if account not in self.zones:
+                self.zones[account] = {z['name']: z['id'] for z in await get_all_zones(token)}
+            zone_id = self.zones[account].get(zone)
+            if not zone_id:
+                return None
+        else:
+            zone_id = zone
+        key = policy_zone(policy)
+        if refresh or key not in self.records or self.generations.get(key) != _zone_generation.get(key, 0):
+            self.records[key] = await (arvan_get_dns_records(token, zone_id) if provider == 'arvan'
+                                       else get_dns_records(token, zone_id))
+            self.generations[key] = _zone_generation.get(key, 0)
+        return selected_dns_records(policy, self.records[key], ip)
+
+    def invalidate(self, policy):
+        key = policy_zone(policy)
+        self.records.pop(key, None)
+        _zone_generation[key] = _zone_generation.get(key, 0) + 1
+
+_dns_locks = {}
+
+def dns_lock(policy):
+    return _dns_locks.setdefault(policy_zone(policy), asyncio.Lock())
+
+def update_policy_runtime(policy, **changes):
+    config, live = current_policy(policy)
+    if not live:
+        return False
+    for key, value in changes.items():
+        if value is None:
+            live.pop(key, None)
+            policy.pop(key, None)
+        else:
+            live[key] = copy.deepcopy(value)
+            policy[key] = copy.deepcopy(value)
+    save_config(config)
+    return True
+
+def log_policy_event(policy, event_type, **details):
+    log = load_monitoring_log()
+    log.append({'timestamp': datetime.now().isoformat(), 'event_type': event_type,
+                'policy_name': policy.get('policy_name'), 'policy_id': policy['policy_id'], **details})
+    save_monitoring_log(log)
+
+def policy_recipients(config, policy):
+    recipients = config.get('notifications', {}).get('recipients', {})
+    return set(SUPER_ADMIN_IDS) | set(recipients.get('__policy__' + policy['policy_name'],
+                                                    recipients.get('__default__', [])))
+
+async def policy_alert(context, config, policy, key, **values):
+    if config.get('notifications', {}).get('enabled', True):
+        await send_notification(context, policy_recipients(config, policy), 'messages.' + key,
+                                policy_name=policy['policy_name'], add_settings_button=True, **values)
+
+_primary_rechecks = set()
+
+def recheck_after_stale_write(context, policy):
+    """A provider can finish an already submitted write after the user edits the rule."""
+    latest = find_policy(load_config(), policy['policy_id'])
+    if not latest or not primary_pending(latest) or not policy_is_current(latest):
+        return
+    if primary_pending(latest).get('revision') == primary_pending(policy).get('revision'):
+        return
+
+    async def reconcile():
+        try:
+            await check_one_policy(context, latest)
+        except Exception:
+            logger.exception("Could not reconcile edited primary; pending for next health check")
+
+    task = asyncio.create_task(reconcile())
+    _primary_rechecks.add(task)
+    task.add_done_callback(_primary_rechecks.discard)
+
+async def apply_policy_dns(context, policy, dns, records, target, event, previous):
+    """Called under the zone lock. Save retry intent before the first provider write."""
+    config, live = current_policy(policy)
+    if not live:
+        return 'stale'
+    bindings = {name: str(record['id']) for name, record in records.items()}
+    retry = {'target': target, 'event': event, 'previous': previous}
+    if not update_policy_runtime(policy, record_ids=bindings, dns_retry=retry):
+        return 'stale'
+    provider, account, zone = policy_zone(policy)
+    token = get_account_token(provider, account)
+    zone_id = dns.zones[account][zone] if provider == 'cloudflare' else zone
+    changed = 0
+    attempted = False
+    for record in records.values():
+        if normalized_address(record.get('content')) == target:
+            continue
+        if not policy_is_current(policy):
+            dns.invalidate(policy)
+            if attempted:
+                recheck_after_stale_write(context, policy)
+            return 'stale'
+        attempted = True
+        try:
+            result = await update_provider_record(provider, token, zone_id, record, target, policy=policy)
+            if result.get('success') is True:
+                changed += 1
+        except Exception:
+            logger.exception("DNS update failed for %s", record['name'])
+    if attempted:
+        dns.invalidate(policy)
+        if not policy_is_current(policy):
+            recheck_after_stale_write(context, policy)
+            return 'stale'
+        try:
+            verified = await dns.read(policy, target, refresh=True)
+        except Exception:
+            logger.exception("DNS verification failed for %s", zone)
+            verified = None
+    else:
+        verified = records
+    config, live = current_policy(policy)
+    if not live:
+        if attempted:
+            recheck_after_stale_write(context, policy)
+        return 'stale'
+    total = len(records)
+    confirmed = sum(normalized_address(r.get('content')) == target for r in (verified or {}).values())
+    status = context.bot_data.setdefault('health_status', {}).setdefault(policy['policy_id'], {})
+    if confirmed != total:
+        status['active_ip'] = None
+        failure = (target, confirmed, total)
+        if status.get('last_failure') != failure:
+            status['last_failure'] = failure
+            await policy_alert(context, config, policy, 'dns_partial', ip=target,
+                               confirmed=confirmed, failed=total-confirmed)
+        return 'partial'
+    pending = policy.get('pending_primary_change') or {}
+    changes = {'dns_retry': None}
+    if event in ('PRIMARY_IP_CHANGE', 'FAILBACK') and pending:
+        changes['pending_primary_change'] = None
+    if not update_policy_runtime(policy, **changes):
+        return 'stale'
+    status.update(active_ip=target, downtime_start=None, uptime_start=None, critical_alert_sent=False)
+    status.pop('last_failure', None)
+    if attempted and provider == 'cloudflare':
+        try:
+            await clear_zone_cache_for_all_users(context.application.persistence, zone_id)
+        except Exception:
+            logger.warning("Could not invalidate cached records for %s", zone)
+    log_policy_event(policy, event, from_ip=previous, to_ip=target, updated_records=changed, total_records=total)
+    if pending and event in ('PRIMARY_IP_CHANGE', 'FAILBACK'):
+        await policy_alert(context, config, policy, 'primary_ip_change_applied_notification',
+                           from_ip=pending.get('from_ip') or previous, to_ip=target,
+                           updated_count=changed, total_records=total)
+    elif event == 'FAILBACK':
+        await policy_alert(context, config, policy, 'failback_executed_notification', primary_ip=target)
+    elif event == 'FAILOVER':
+        await policy_alert(context, config, policy, 'failover_notification_message', from_ip=previous, to_ip=target)
+    elif event == 'LB_ROTATION':
+        await policy_alert(context, config, policy, 'lb_rotation_notification', from_ip=previous, to_ip=target)
+    return 'applied'
+
+def policy_health_status(context, policy):
+    states = context.bot_data.setdefault('health_status', {})
+    return states.setdefault(policy['policy_id'], {})
+
+def active_addresses(records):
+    return {normalized_address(record.get('content')) for record in records.values()}
+
+def primary_pending(policy):
+    pending = policy.get('pending_primary_change') or {}
+    return pending if pending.get('to_ip') == policy.get('primary_ip') else {}
+
+def overlaps_load_balancer(config, policy):
+    targets = policy_targets(policy)
+    return any(lb.get('enabled', True) and targets & policy_targets(lb)
+               for lb in config.get('load_balancer_policies', []))
+
+async def process_failover(context, policy, health, resolved, dns, hybrid=None):
+    async with dns_lock(policy):
+        config, live = current_policy(policy)
+        if not live:
+            return 'stale'
+        status = policy_health_status(context, policy)
+        primary_ips = resolved.get(policy.get('primary_ip'), [])
+        primary = primary_ips[0] if primary_ips else None
+        backups = [ip for value in policy.get('backup_ips', []) for ip in resolved.get(value, [])]
+        groups = config.get('monitoring_groups', {})
+        if not _probe_spec(policy, groups.get(policy.get('primary_monitoring_group'))):
+            primary = None
+        if backups and not _probe_spec(policy, groups.get(policy.get('backup_monitoring_group'))):
+            backups = []
+        pending = primary_pending(policy)
+        if overlaps_load_balancer(config, policy):
+            if hybrid is None or any(key not in hybrid for key in policy_targets(policy)):
+                return 'hybrid'
+            active = {hybrid[key] for key in policy_targets(policy)}
+            if len(active) != 1 or health.get(next(iter(active))) is not False:
+                return 'hybrid'
+            primary = next(iter(active))
+            pending = {}
+        if not primary or health.get(primary) is None:
+            status.pop('uptime_start', None)
+            status.pop('downtime_start', None)
+            status['active_ip'] = None
+            return 'unknown'
+        if pending and health[primary] is False and not pending.get('requires_failback'):
+            pending = dict(pending, requires_failback=True, primary_down_observed_at=datetime.now().isoformat())
+            if not update_policy_runtime(policy, pending_primary_change=pending):
+                return 'stale'
+        records = await dns.read(policy, primary)
+        if not policy_is_current(policy):
+            return 'stale'
+        if not records:
+            status['active_ip'] = None
+            return 'dns_unavailable'
+        addresses = active_addresses(records)
+        active = next(iter(addresses)) if len(addresses) == 1 else None
+        status['active_ip'] = active
+        previous = active or ', '.join(sorted(str(ip) for ip in addresses))
+        retry = policy.get('dns_retry') or {}
+        if retry and health.get(retry['target']) is True and retry['target'] in [primary, *backups]:
+            if retry['event'] == 'FAILOVER' and health[primary] is True and not pending.get('requires_failback'):
+                update_policy_runtime(policy, dns_retry=None)
+            elif retry['event'] != 'FAILBACK' or policy.get('auto_failback', True):
+                return await apply_policy_dns(context, policy, dns, records, retry['target'],
+                                              retry['event'], retry['previous'])
+        if health[primary] is True:
+            status['downtime_start'] = None
+            status['critical_alert_sent'] = False
+            if pending and not pending.get('requires_failback'):
+                return await apply_policy_dns(context, policy, dns, records, primary, 'PRIMARY_IP_CHANGE', previous)
+            if addresses == {primary}:
+                status.pop('uptime_start', None)
+                if pending or retry:
+                    update_policy_runtime(policy, pending_primary_change=None, dns_retry=None)
+                return 'active'
+            if not policy.get('auto_failback', True):
+                status.pop('uptime_start', None)
+                return 'failback_disabled'
+            if pending or addresses.intersection(backups):
+                now = datetime.now()
+                if not status.get('uptime_start'):
+                    status['uptime_start'] = now.isoformat()
+                    await policy_alert(context, config, policy, 'failback_alert_notification',
+                                       primary_ip=primary, failback_minutes=policy.get('failback_minutes', 5))
+                if now - datetime.fromisoformat(status['uptime_start']) < timedelta(minutes=policy.get('failback_minutes', 5)):
+                    return 'waiting'
+            return await apply_policy_dns(context, policy, dns, records, primary, 'FAILBACK', previous)
+
+        status.pop('uptime_start', None)
+        if active in backups and health.get(active) is True:
+            status.update(downtime_start=None, critical_alert_sent=False)
+            return 'backup'
+        if any(ip in backups and health.get(ip) is None for ip in addresses):
+            return 'unknown'
+        if primary in addresses and not retry:
+            now = datetime.now()
+            if not status.get('downtime_start'):
+                status['downtime_start'] = now.isoformat()
+                await policy_alert(context, config, policy, 'server_alert_notification', ip=primary)
+            if now - datetime.fromisoformat(status['downtime_start']) < timedelta(minutes=policy.get('failover_minutes', 2)):
+                return 'waiting'
+        backup = next((ip for ip in backups if health.get(ip) is True and (':' in ip) == (':' in primary)), None)
+        if backup:
+            return await apply_policy_dns(context, policy, dns, records, backup, 'FAILOVER', previous)
+        if len(backups) < len(policy.get('backup_ips', [])) or any(health.get(ip) is None for ip in backups):
+            return 'unknown'
+        if not status.get('critical_alert_sent'):
+            status['critical_alert_sent'] = True
+            await policy_alert(context, config, policy, 'failover_notification_all_down',
+                               primary_ip=primary, backup_ips=', '.join(backups))
+        return 'down'
+
+async def process_load_balancer(context, policy, health, resolved, dns, hybrid):
+    async with dns_lock(policy):
+        config, live = current_policy(policy)
+        if not live or not _probe_spec(policy, config.get('monitoring_groups', {}).get(policy.get('monitoring_group'))):
+            return
+        pool = {}
+        for item in policy.get('ips', []):
+            if not item.get('enabled', True):
+                continue
+            for ip in resolved.get(item.get('value'), []):
+                pool[ip] = pool.get(ip, 0) + max(1, int(item.get('weight', 1)))
+        status = policy_health_status(context, policy)
+        if not pool:
+            status['active_ip'] = None
+            return
+        healthy = {ip: weight for ip, weight in pool.items() if health.get(ip) is True}
+        records = await dns.read(policy, next(iter(healthy or pool)))
+        if not policy_is_current(policy):
+            return
+        if not records:
+            status['active_ip'] = None
+            return
+        addresses = active_addresses(records)
+        active = next(iter(addresses)) if len(addresses) == 1 else None
+        status['active_ip'] = active
+        if not healthy:
+            if all(health.get(ip) is False for ip in pool):
+                status['lb_next_rotation_time'] = None
+                if active in pool:
+                    hybrid.update(dict.fromkeys(policy_targets(policy), active))
+            return
+        now = datetime.now()
+        due = status.get('lb_next_rotation_time')
+        retry = (policy.get('dns_retry') or {}).get('target')
+        if active in healthy and not retry and due and datetime.fromisoformat(due) > now:
+            hybrid.update(dict.fromkeys(policy_targets(policy), active))
+            return
+        if active in pool and health.get(active) is None:
+            return
+        if retry in healthy:
+            chosen = retry
+        elif policy.get('rotation_algorithm') == 'round_robin':
+            weights = status.get('wrr_state', {})
+            scores = {ip: weights.get(ip, 0) + weight for ip, weight in healthy.items()}
+            chosen = max(scores, key=scores.get)
+            scores[chosen] -= sum(healthy.values())
+            status['wrr_state'] = scores
+        else:
+            chosen = random.choices(list(healthy), weights=list(healthy.values()), k=1)[0]
+        if active != chosen or retry:
+            result = await apply_policy_dns(context, policy, dns, records, chosen, 'LB_ROTATION',
+                                            active or ', '.join(sorted(addresses)))
+            if result != 'applied':
+                return
+        minimum = policy.get('rotation_min_hours', 1.0)
+        delay = random.uniform(minimum, policy.get('rotation_max_hours', minimum))
+        status['lb_next_rotation_time'] = (now + timedelta(hours=delay)).isoformat()
+        hybrid.update(dict.fromkeys(policy_targets(policy), chosen))
+
+async def check_one_policy(context, policy):
+    config, current = current_policy(policy)
+    if not current:
+        return 'stale'
+    if overlaps_load_balancer(config, policy):
+        return 'hybrid'
+    resolved = {}
+    checks = await gather_all_ips_to_check(config, resolved, only=policy)
+    primary = resolved.get(policy.get('primary_ip'), [])
+    if not primary or primary[0] not in checks:
+        return 'unknown'
+    cycle = current_health_cycle(config)
+    health, _, _ = await perform_health_checks(context, {primary[0]: checks[primary[0]]}, cycle)
+    if not policy_is_current(policy):
+        return 'stale'
+    if health.get(primary[0]) is False:
+        backups = {ip: checks[ip] for value in policy.get('backup_ips', [])
+                   for ip in resolved.get(value, []) if ip in checks}
+        results, _, _ = await perform_health_checks(context, backups, cycle)
+        health.update(results)
+    result = await process_failover(context, policy, health, resolved, DNSCycle())
+    if result != 'stale':
+        latest = context.bot_data.setdefault('last_health_results', {})
+        latest.pop(primary[0], None)
+        latest.update(health)
+    return result
+
+_applying_primary = set()
+
+async def apply_primary_now_callback(update, context):
+    query = update.callback_query
+    lang = get_user_lang(context)
+    if not is_admin(update):
+        await query.answer(get_text('messages.not_a_super_admin', lang), show_alert=True)
+        return
+    _, identity, revision = query.data.split('|')
+    policy = find_policy(load_config(), identity)
+    if not policy or primary_pending(policy).get('revision') != revision:
+        await query.answer(get_text('messages.primary_stale', lang), show_alert=True)
+        return
+    if not policy.get('enabled', True) or policy.get('maintenance_mode'):
+        await query.answer(get_text('messages.primary_inactive', lang), show_alert=True)
+        return
+    if (identity, revision) in _applying_primary:
+        await query.answer(get_text('messages.manual_check_in_progress', lang))
+        return
+    _applying_primary.add((identity, revision))
+    try:
+        await query.answer()
+        await query.edit_message_text(get_text('messages.manual_check_in_progress', lang))
+        try:
+            result = await check_one_policy(context, policy)
+        except Exception:
+            logger.exception("Immediate primary check failed")
+            result = 'dns_unavailable'
+    finally:
+        _applying_primary.discard((identity, revision))
+    key = 'primary_' + result
+    await query.edit_message_text(get_text('messages.' + key, lang, ip=escape_html(policy['primary_ip'])),
+                                  parse_mode='HTML', reply_markup=InlineKeyboardMarkup([[
+                                      InlineKeyboardButton(get_text('buttons.back_to_policy_details', lang),
+                                                           callback_data=f'failover_policy_view|{identity}')]]))
 
 CIDR_MAX_HOSTS = 256
 CIDR_MAX_TOTAL_HOSTS = 1024
@@ -3033,7 +3539,6 @@ def cidr_validate_address(address, config, exclude_index=None):
     return str(ipaddress.ip_network(address.strip(), strict=False))
 
 def cidr_monitor_key(monitor, group):
-    # Port, node/threshold changes require a new baseline; unrelated config stays intact.
     signature = [monitor.get('cidr_id', monitor.get('monitor_name')), monitor.get('ip'),
                  monitor.get('check_port'), monitor.get('monitoring_group'),
                  sorted(set(group.get('nodes') or [])), group.get('threshold')]
@@ -3064,22 +3569,14 @@ def cidr_monitor_specs(config, enabled_only=True):
             logger.warning('Skipping invalid CIDR monitor: %s', monitor.get('monitor_name'))
     return specs
 
-async def cidr_check_host(spec, ip):
-    """Only configured nodes count. Missing/auto-fallback results cannot imply UP."""
-    target = f'[{ip}]' if ':' in ip else ip
-    results = await check_host.perform_check(target, spec['port'], spec['nodes'], allow_fallback=False)
-    if results is None and check_host.rate_limit_remaining():
+async def cidr_check_host(spec, ip, cycle=None):
+    if cycle is None:
+        cycle = current_health_cycle(load_config() or {})
+    rules = [(tuple(spec['nodes']), spec['threshold'])]
+    result = await cycle.check(ip, {spec['port']: rules})
+    if result is None and check_host.rate_limit_remaining():
         raise check_host.CheckHostRateLimited()
-    if not isinstance(results, dict):
-        return None
-    values = [results[node] for node in spec['nodes'] if type(results.get(node)) is bool]
-    failures = values.count(False)
-    successes = values.count(True)
-    if failures >= spec['threshold']:
-        return False
-    if successes > len(spec['nodes']) - spec['threshold']:
-        return True
-    return None
+    return result
 
 async def cidr_send_summary(context, recipients, message_key, down_ips, **summary):
     """Include unreachable addresses, splitting large lists into short messages."""
@@ -3101,6 +3598,7 @@ async def cidr_monitor_job(context: ContextTypes.DEFAULT_TYPE):
         if check_host.rate_limit_remaining():
             await cidr_save_progress(context)
             return
+        cycle = current_health_cycle(config)
         scan_settings = cidr_scan_settings(config)
         states = context.bot_data.setdefault('cidr_monitor_status', {})
         all_specs = cidr_monitor_specs(config, enabled_only=False)
@@ -3122,6 +3620,15 @@ async def cidr_monitor_job(context: ContextTypes.DEFAULT_TYPE):
         start_lock = asyncio.Lock()
         deferred = []
         observations = []
+        batch_ips = {ip for _, ip in batch}
+        shared = await gather_all_ips_to_check(config, only={'backup_ips': list(batch_ips)})
+        plans = {ip: shared.get(ip, {}).get('ports', {}) for ip in batch_ips}
+        for spec in specs:
+            for ip in batch_ips.intersection(spec['hosts']):
+                rules = plans[ip].setdefault(spec['port'], [])
+                rule = (tuple(spec['nodes']), spec['threshold'])
+                if rule not in rules:
+                    rules.append(rule)
 
         async def worker():
             nonlocal started, next_start
@@ -3141,8 +3648,10 @@ async def cidr_monitor_job(context: ContextTypes.DEFAULT_TYPE):
                     started += 1
                     next_start = time.monotonic()+start_spacing
                 try:
-                    online = await asyncio.wait_for(cidr_check_host(spec, ip),
+                    online = await asyncio.wait_for(cycle.check(ip, plans[ip]),
                                                     timeout=min(120, max(0.1, deadline-time.monotonic())))
+                    if online is None and check_host.rate_limit_remaining():
+                        raise check_host.CheckHostRateLimited()
                 except check_host.CheckHostRateLimited:
                     deferred.append(offset)
                     return
@@ -3153,7 +3662,6 @@ async def cidr_monitor_job(context: ContextTypes.DEFAULT_TYPE):
         await asyncio.gather(*(worker() for _ in range(min(scan_settings['concurrency'], len(batch)))))
         advance = min(deferred) if deferred else started
         context.bot_data['cidr_scan_cursor'] = (cursor + advance) % len(queue)
-        # Discard in-flight results if the monitor was removed, disabled or edited.
         latest_config = load_config()
         if latest_config is None:
             return
@@ -3165,7 +3673,6 @@ async def cidr_monitor_job(context: ContextTypes.DEFAULT_TYPE):
                 continue
             state = states.setdefault(spec['key'], {'hosts': {}, 'initial_report_sent': False})
             previous = state['hosts'].get(ip)
-            # Preserve the last known value but mark an unsuccessful observation unknown.
             sample = {'online': online if online is not None else (previous or {}).get('online'),
                       'checked_at': stamp, 'unknown': online is None}
             state['hosts'][ip] = sample
@@ -3209,7 +3716,6 @@ async def cidr_monitor_job(context: ContextTypes.DEFAULT_TYPE):
                                                 up=up, down=len(down_ips), **common)
                     state['initial_report_sent'] = True
         finally:
-            # PTB normally persists periodically; explicitly update before flushing too.
             await cidr_save_progress(context)
 
 async def cidr_status_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, monitor_index=None):
@@ -3265,202 +3771,148 @@ async def cidr_status_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     except (KeyError, IndexError, ValueError):
         await send_or_edit(update, context, get_text('messages.cidr_invalid', lang))
 
-async def check_ip_health(ip: str, port: int, timeout: int = 5) -> bool:
+def _probe_spec(policy, group):
+    if not isinstance(group, dict) or policy.get('check_type', 'tcp') != 'tcp':
+        return None
     try:
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=timeout)
-        writer.close()
-        await writer.wait_closed()
-        return True
-    except (socket.gaierror, ConnectionRefusedError, asyncio.TimeoutError, OSError):
-        return False
+        port = int(policy.get('check_port'))
+        nodes = tuple(dict.fromkeys(group.get('nodes') or []))
+        threshold = int(group.get('threshold', 1))
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if not (1 <= port <= 65535 and 1 <= threshold <= len(nodes)
+            and all(isinstance(n, str) and n for n in nodes)):
+        return None
+    return port, nodes, threshold
 
-async def get_ip_health_with_cache(context: ContextTypes.DEFAULT_TYPE, ip: str, check_details: dict) -> tuple[bool, bool]:
-    """
-    Checks IP health using the details provided in the check_details dictionary.
-    """
-    if not ip:
-        return True, True
-
-    is_online = True
-    service_failed = False
-
-    check_type = check_details.get('check_type', 'tcp')
-    port = check_details.get('check_port')
-    nodes = check_details.get('nodes', [])
-    threshold = check_details.get('threshold')
-
-    if not port:
-        logger.warning(f"No check_port defined for IP {ip}. Assuming online.")
-        return True, True
-
-    use_advanced_monitoring = bool(nodes and threshold)
-
-    if use_advanced_monitoring:
-        logger.info(f"IP '{ip}' advanced {check_type.upper()} check started...")
-        check_results = None
-
-        if check_type == 'http':
-            path = check_details.get('check_path', '/')
-            protocol = 'https' if check_details.get('check_protocol', 'https') != 'http' else 'http'
-            check_results = await check_host.perform_http_check(ip, port, path, protocol, nodes)
-        else:
-            check_results = await check_host.perform_check(ip, port, nodes)
-
-        if check_results is None:
-            logger.warning(f"Could not get check results for {ip}. Assuming online as a fail-safe.")
-            is_online = True
-            service_failed = True
-        else:
-            failures = sum(1 for result in check_results.values() if not result)
-            is_online = failures < threshold
-            logger.info(f"IP '{ip}' check complete. Failures: {failures}/{len(nodes)}. Threshold: {threshold}. Online: {colored_online_status(is_online)}")
-    else:
-        is_online = await check_ip_health(ip, port)
-        logger.info(f"IP '{ip}' simple check complete. Online: {colored_online_status(is_online)}")
-
-    return is_online, service_failed
-
-async def gather_all_ips_to_check(config: dict) -> dict:
-    """
-    Gathers all unique IPs/Hostnames, resolves hostnames, and prepares them for health checks.
-    """
-    unique_checks = {}
-    all_policies = config.get("load_balancer_policies", []) + config.get("failover_policies", [])
-    monitoring_groups = config.get("monitoring_groups", {})
-
-    items_to_resolve = []
-
-    for policy in all_policies:
-        if not policy.get('enabled', True):
+async def gather_all_ips_to_check(config: dict, resolved=None, only=None) -> dict:
+    """One IP, ordered distinct ports, one request per port with the union of its nodes."""
+    if resolved is None:
+        resolved = {}
+    groups = config.get('monitoring_groups', {})
+    targets = []
+    for policy in config.get('failover_policies', []):
+        if not policy.get('enabled', True) or policy.get('maintenance_mode'):
             continue
-
-        is_failover = 'primary_ip' in policy
-
-        if is_failover:
-            items_to_resolve.append({'value': policy.get('primary_ip'), 'policy': policy, 'is_primary': True})
-            for backup_ip in policy.get('backup_ips', []):
-                items_to_resolve.append({'value': backup_ip, 'policy': policy, 'is_primary': False})
-        else:
-            for item in policy.get("ips", []):
-                if item.get('enabled', True):
-                    items_to_resolve.append({'value': item.get('value'), 'policy': policy})
-
-    for monitor in config.get("standalone_monitors", []):
+        targets.append((policy.get('primary_ip'), policy, 'primary_monitoring_group'))
+        targets.extend((ip, policy, 'backup_monitoring_group') for ip in policy.get('backup_ips', []))
+    for policy in config.get('load_balancer_policies', []):
+        if policy.get('enabled', True) and not policy.get('maintenance_mode'):
+            targets.extend((item.get('value'), policy, 'monitoring_group')
+                           for item in policy.get('ips', []) if item.get('enabled', True))
+    for monitor in config.get('standalone_monitors', []):
         if monitor.get('enabled', True) and '/' not in str(monitor.get('ip', '')):
-            items_to_resolve.append({'value': monitor.get('ip'), 'policy': monitor})
+            targets.append((monitor.get('ip'), monitor, 'monitoring_group'))
+    hosts = list(dict.fromkeys(value for value, _, _ in targets if isinstance(value, str) and value))
+    if only is not None:
+        selected = {only.get('primary_ip'), *only.get('backup_ips', [])}
+        hosts = [host for host in hosts if host in selected or is_valid_ip(host)]
+    hosts = [host for host in hosts if host not in resolved]
+    results = await asyncio.gather(*(resolve_dns_to_ips(host) for host in hosts), return_exceptions=True)
+    resolved.update({host: ips if isinstance(ips, list) else [] for host, ips in zip(hosts, results)})
+    checks = {}
+    for value, policy, group_field in targets:
+        spec = _probe_spec(policy, groups.get(policy.get(group_field)))
+        if spec is None:
+            continue
+        port, nodes, threshold = spec
+        for ip in resolved.get(value, []):
+            check = checks.setdefault(ip, {'ip': ip, 'ports': {}})
+            rules = check['ports'].setdefault(port, [])
+            if (nodes, threshold) not in rules:
+                rules.append((nodes, threshold))
+    for spec in cidr_monitor_specs(config):
+        for ip in checks.keys() & set(spec['hosts']):
+            rules = checks[ip]['ports'].setdefault(spec['port'], [])
+            rule = (tuple(spec['nodes']), spec['threshold'])
+            if rule not in rules:
+                rules.append(rule)
+    return checks
 
-    resolve_tasks = [resolve_dns_to_ips(item['value']) for item in items_to_resolve if not is_valid_ip(item['value'])]
-    resolved_results = await asyncio.gather(*resolve_tasks)
+class IPHealthCycle:
+    """Share in-flight probes and their results between all entry points in this cycle."""
+    def __init__(self, interval):
+        self.started = time.monotonic()
+        self.interval = interval
+        self.tasks = {}
+        self.plans = {}
+        self.attempted = {}
+        self.healthy = set()
 
-    resolved_map = {}
-    hostname_items = [item for item in items_to_resolve if not is_valid_ip(item['value'])]
-    for i, item in enumerate(hostname_items):
-        resolved_map[item['value']] = resolved_results[i]
+    async def check(self, ip, ports):
+        if ip in self.healthy:
+            return True
+        plan = self.plans.setdefault(ip, {})
+        for port, rules in ports.items():
+            selected = plan.setdefault(port, [])
+            selected.extend(rule for rule in rules if rule not in selected)
+        task = self.tasks.get(ip)
+        if task is None or task.done():
+            task = asyncio.create_task(self._run(ip))
+            self.tasks[ip] = task
+        return await asyncio.shield(task)
 
-    for item in items_to_resolve:
-        value = item['value']
-        policy = item['policy']
-        ips_to_add = []
+    async def _run(self, ip):
+        attempts = self.attempted.setdefault(ip, {})
+        while True:
+            pending = next((p for p in self.plans[ip] if p not in attempts), None)
+            if pending is None or check_host.rate_limit_remaining():
+                break
+            rules = list(self.plans[ip][pending])
+            nodes = list(dict.fromkeys(node for group, _ in rules for node in group))
+            try:
+                raw = await check_host.perform_check(ip, pending, nodes, allow_fallback=False, thresholds=rules)
+            except Exception:
+                logger.exception("Check-Host failed for %s:%s", ip, pending)
+                raw = None
+            attempts[pending] = raw
+            if any(check_host.node_verdict(raw, group, threshold) is True
+                   for group, threshold in self.plans[ip][pending]):
+                self.healthy.add(ip)
+                return True
+        verdicts = [check_host.node_verdict(attempts.get(port), group, threshold)
+                    for port, rules in self.plans[ip].items() for group, threshold in rules]
+        if True in verdicts:
+            self.healthy.add(ip)
+            return True
+        return False if verdicts and all(v is False for v in verdicts) else None
 
-        if is_valid_ip(value):
-            ips_to_add.append(value)
-        else:
-            ips_to_add.extend(resolved_map.get(value, []))
+_health_cycle = None
 
-        for ip in ips_to_add:
-            if ip in unique_checks:
-                continue
+def current_health_cycle(config, scheduled=False):
+    global _health_cycle
+    if _health_cycle is None or time.monotonic() - _health_cycle.started >= _health_cycle.interval:
+        old = _health_cycle
+        _health_cycle = IPHealthCycle(get_health_check_interval_seconds(config))
+        if old:
+            for ip, task in old.tasks.items():
+                if not task.done():
+                    _health_cycle.tasks[ip] = task
+                    _health_cycle.plans[ip] = old.plans[ip]
+                    _health_cycle.attempted[ip] = old.attempted.setdefault(ip, {})
+    if scheduled:
+        _health_cycle.interval = get_health_check_interval_seconds(config)
+    return _health_cycle
 
-            group_name = None
-            if 'primary_ip' in policy:
-                is_primary = item.get('is_primary', False)
-                group_name = policy.get('primary_monitoring_group') if is_primary else policy.get('backup_monitoring_group')
-            else:
-                group_name = policy.get('monitoring_group')
-
-            if group_name and group_name in monitoring_groups:
-                group_data = monitoring_groups[group_name]
-                unique_checks[ip] = {
-                    "ip": ip,
-                    "check_port": policy.get("check_port"),
-                    "check_type": policy.get("check_type", "tcp"),
-                    "check_path": policy.get("check_path", "/"),
-                    "check_protocol": policy.get("check_protocol", "https"),
-                    "nodes": group_data.get("nodes", []),
-                    "threshold": group_data.get("threshold", 1)
-                }
-    return unique_checks
-
-async def _run_single_health_check_with_timeout(context: ContextTypes.DEFAULT_TYPE, check: dict, timeout_seconds: int) -> tuple[bool, bool]:
-    """Runs one health check with a hard timeout so a stuck Check-Host request cannot block the whole job."""
-    ip = check.get('ip')
-    started_at = time.monotonic()
+async def perform_health_checks(context, unique_checks, cycle=None):
+    if cycle is None:
+        cycle = current_health_cycle(load_config() or {})
     try:
-        result = await asyncio.wait_for(
-            get_ip_health_with_cache(context, ip, check),
-            timeout=timeout_seconds
-        )
-        elapsed = time.monotonic() - started_at
-        logger.info(f"[HEALTH TIMER] IP '{ip}' finished in {elapsed:.1f}s.")
-        return result
-    except asyncio.TimeoutError:
-        elapsed = time.monotonic() - started_at
-        logger.warning(
-            f"[HEALTH TIMER] IP '{ip}' timed out after {elapsed:.1f}s "
-            f"(limit: {timeout_seconds}s). Marking result as UNKNOWN and monitoring service failure."
-        )
-
-        return True, True
-
-async def perform_health_checks(context: ContextTypes.DEFAULT_TYPE, unique_checks: dict) -> tuple[dict, bool, set]:
-    """
-    Performs concurrent health checks for all provided IPs.
-    Unknown results are returned separately so one failed Check-Host request does
-    not block unrelated policies or get treated as an online server.
-    """
-    checks_to_perform = list(unique_checks.values())
-    try:
-        timeout_seconds = int(os.getenv("ADVANCED_CHECK_TIMEOUT_SECONDS", "120"))
+        timeout = max(10, int(os.getenv('ADVANCED_CHECK_TIMEOUT_SECONDS', '120')))
     except ValueError:
-        timeout_seconds = 120
-    timeout_seconds = max(10, timeout_seconds)
-
-    tasks = [_run_single_health_check_with_timeout(context, check, timeout_seconds) for check in checks_to_perform]
-
-    batch_started_at = time.monotonic()
-    logger.info(
-        f"Dispatching {len(tasks)} health checks concurrently "
-        f"with per-IP hard timeout of {timeout_seconds}s..."
-    )
+        timeout = 120
+    tasks = [asyncio.wait_for(cycle.check(ip, check['ports']), timeout)
+             for ip, check in unique_checks.items()]
+    logger.info("Dispatching %d health checks concurrently", len(tasks))
     results = await asyncio.gather(*tasks, return_exceptions=True)
-    logger.info(f"[HEALTH TIMER] perform_health_checks finished in {time.monotonic() - batch_started_at:.1f}s.")
-
-    health_results = {}
-    service_failure_detected = False
-    unknown_ips = set()
-
-    for i, check in enumerate(checks_to_perform):
-        ip = check['ip']
-        if isinstance(results[i], Exception):
-            service_failure_detected = True
-            unknown_ips.add(ip)
-            logger.error(f"Health check for IP {ip} failed with an exception: {results[i]}", exc_info=isinstance(results[i], Exception))
-        else:
-            is_online, service_failed_for_ip = results[i]
-            if service_failed_for_ip:
-                service_failure_detected = True
-                unknown_ips.add(ip)
-            else:
-                health_results[ip] = is_online
-
-    return health_results, service_failure_detected, unknown_ips
+    health = {ip: value for ip, value in zip(unique_checks, results) if type(value) is bool}
+    unknown = set(unique_checks) - health.keys()
+    return health, bool(unknown), unknown
 
 async def health_check_job(context: ContextTypes.DEFAULT_TYPE):
     async with health_check_lock:
         job_started_at = time.monotonic()
         load_translations()
-        monitoring_log = load_monitoring_log()
-
         try:
             logger.info("--- [HEALTH CHECK] Job Started ---")
             config = load_config()
@@ -3468,15 +3920,15 @@ async def health_check_job(context: ContextTypes.DEFAULT_TYPE):
                 logger.error("--- [HEALTH CHECK] HALTED: Config file is corrupted."); return
 
             gather_started_at = time.monotonic()
-            unique_checks = await gather_all_ips_to_check(config)
+            resolved = {}
+            cycle = current_health_cycle(config, scheduled=True)
+            unique_checks = await gather_all_ips_to_check(config, resolved)
             logger.info(f"[HEALTH TIMER] gather_all_ips_to_check finished in {time.monotonic() - gather_started_at:.1f}s. Unique checks: {len(unique_checks)}")
-            await hcloud_check_traffic_alerts(context, config)
             if not unique_checks:
-                logger.info("--- [HEALTH CHECK] No policies or monitors to check. Job Finished ---")
-                return
+                logger.info("No valid checks configured")
 
             checks_started_at = time.monotonic()
-            health_results, service_failure_detected_in_job, unknown_health_ips = await perform_health_checks(context, unique_checks)
+            health_results, service_failure_detected_in_job, unknown_health_ips = await perform_health_checks(context, unique_checks, cycle)
             logger.info(f"[HEALTH TIMER] health check stage finished in {time.monotonic() - checks_started_at:.1f}s.")
 
             now_iso = datetime.now().isoformat()
@@ -3487,7 +3939,7 @@ async def health_check_job(context: ContextTypes.DEFAULT_TYPE):
                 new_failure_count = context.bot_data.get('check_host_failure_count', 0) + 1
                 context.bot_data['check_host_failure_count'] = new_failure_count
                 logger.warning(f"Check-Host service failed for one or more IPs. Failure count is now: {new_failure_count}.")
-                if new_failure_count == 3:
+                if new_failure_count == 3 and config.get('notifications', {}).get('enabled', True):
                     await send_notification(context, SUPER_ADMIN_IDS, 'messages.check_host_api_down_alert', add_settings_button=True)
                 logger.warning(
                     "[HEALTH CHECK] Monitoring results are incomplete/unknown. "
@@ -3499,459 +3951,29 @@ async def health_check_job(context: ContextTypes.DEFAULT_TYPE):
 
             context.bot_data['last_health_results'] = health_results
             context.bot_data['last_health_check_time'] = datetime.now()
-            for ip, is_online in health_results.items():
-                monitoring_log.append({
-                    "timestamp": now_iso, "event_type": "IP_STATUS",
-                    "ip": ip, "status": "UP" if is_online else "DOWN"
-                })
-
-            if 'health_status' not in context.bot_data: context.bot_data['health_status'] = {}
-            status_data = context.bot_data['health_status']
+            monitoring_log = load_monitoring_log()
+            append_ip_status_logs(monitoring_log, health_results, now_iso, config)
+            save_monitoring_log(monitoring_log)
+            dns = DNSCycle()
             lb_active_ips_map = {}
             recipients_map = config.setdefault("notifications", {}).setdefault("recipients", {})
             recipients_map.setdefault("__default__", [])
 
-            logger.info("--- [HEALTH CHECK] Stage 1: Processing Load Balancer Policies ---")
-            lb_policies = [p for p in config.get("load_balancer_policies", []) if p.get('enabled', True)]
-            for policy in lb_policies:
-                policy_name = policy.get('policy_name', 'Unnamed LB')
-                if not policy.get('enabled', True):
+            for policy in config.get('load_balancer_policies', []):
+                if not policy.get('enabled', True) or policy.get('maintenance_mode'):
                     continue
+                try:
+                    await process_load_balancer(context, policy, health_results, resolved, dns, lb_active_ips_map)
+                except Exception:
+                    logger.exception("Load balancer failed: %s", policy.get('policy_name'))
 
-                if policy.get('maintenance_mode', False):
-                    logger.info(f"Policy '{policy_name}' is in maintenance mode. Skipping rotations.")
-                    status_data.setdefault(policy_name, {})['active_ip'] = get_text('messages.status_in_maintenance', 'fa')
+            for policy in config.get('failover_policies', []):
+                if not policy.get('enabled', True) or policy.get('maintenance_mode'):
                     continue
-
-                else:
-                    current_status = status_data.get(policy_name, {}).get('active_ip')
-                if current_status == get_text('messages.status_in_maintenance', 'fa'):
-                    logger.info(f"Policy '{policy_name}' exited maintenance mode. Clearing status.")
-                    status_data[policy_name].pop('active_ip', None)
-                record_names = policy.get('record_names', [])
-                zone_name = policy.get('zone_name')
-                policy_status = status_data.setdefault(policy_name, {'lb_next_rotation_time': None})
-
-                current_pool_with_weights = []
-                for item in policy.get("ips", []):
-                    if not item.get("enabled", True): continue
-
-                    value = item.get("value")
-                    weight = item.get("weight", 1)
-                    if not value: continue
-
-                    if item.get("type") == "hostname":
-                        resolved_ips = await resolve_dns_to_ips(value)
-                        for ip in resolved_ips:
-                            current_pool_with_weights.append({"ip": ip, "weight": weight})
-                    else:
-                        current_pool_with_weights.append({"ip": value, "weight": weight})
-
-                unknown_lb_ips = sorted({
-                    ip_info['ip'] for ip_info in current_pool_with_weights
-                    if ip_info['ip'] in unknown_health_ips
-                })
-                if unknown_lb_ips:
-                    logger.warning(
-                        f"Skipping LB policy '{policy_name}' because health is unknown "
-                        f"for: {unknown_lb_ips}"
-                    )
-                    continue
-
-                healthy_lb_ips_with_weights = [ip_info for ip_info in current_pool_with_weights if health_results.get(ip_info['ip']) is True]
-
-                if not healthy_lb_ips_with_weights:
-                    logger.warning(f"All IPs for LB policy '{policy_name}' are down! No action taken.")
-                    policy_status['lb_next_rotation_time'] = None
-                    policy_status['active_ip'] = "All Down"
-                    continue
-
-                actual_ip_on_cf = await get_policy_current_dns_ip(policy)
-
-                if not actual_ip_on_cf:
-                    logger.warning(f"Could not determine current IP for LB policy '{policy_name}'. Assuming first healthy IP.")
-                    actual_ip_on_cf = healthy_lb_ips_with_weights[0]['ip']
-
-                logger.info(f"LB POLICY '{policy_name}': Checking. Current IP on DNS provider: {actual_ip_on_cf}")
-                logger.info(f"LB POLICY '{policy_name}': Healthy IPs in pool: {[ip['ip'] for ip in healthy_lb_ips_with_weights]}")
-
-                now = datetime.now()
-                next_rotation_time_str = policy_status.get('lb_next_rotation_time')
-                next_rotation_time = datetime.fromisoformat(next_rotation_time_str) if next_rotation_time_str else None
-                logger.info(f"LB POLICY '{policy_name}': Now: {now}, Next Scheduled Rotation: {next_rotation_time}")
-
-                time_to_rotate = False
-                if next_rotation_time:
-                    if now >= next_rotation_time:
-                        time_to_rotate = True
-                else:
-                    time_to_rotate = True
-
-                ip_to_set = actual_ip_on_cf
-                if time_to_rotate:
-                    rotation_algo = policy.get('rotation_algorithm', 'random')
-                    logger.info(f"Rotation triggered for LB '{policy_name}' using '{rotation_algo}' algorithm.")
-                    chosen_ip = None
-                    if rotation_algo == 'round_robin':
-                        policy_status.setdefault('wrr_state', {})
-                        wrr_state = policy_status['wrr_state']
-
-                        current_healthy_ips = {ip_info['ip'] for ip_info in healthy_lb_ips_with_weights}
-                        for ip in list(wrr_state.keys()):
-                            if ip not in current_healthy_ips:
-                                del wrr_state[ip]
-
-                        total_weight = sum(ip_info['weight'] for ip_info in healthy_lb_ips_with_weights)
-                        if total_weight > 0:
-                            best_server_ip = None
-                            for ip_info in healthy_lb_ips_with_weights:
-                                if ip_info['ip'] not in wrr_state:
-                                    wrr_state[ip_info['ip']] = 0
-
-                            for ip_info in healthy_lb_ips_with_weights:
-                                ip = ip_info['ip']
-                                wrr_state[ip] += ip_info['weight']
-                                if best_server_ip is None or wrr_state[ip] > wrr_state[best_server_ip]:
-                                    best_server_ip = ip
-
-                            if best_server_ip:
-                                wrr_state[best_server_ip] -= total_weight
-                                chosen_ip = best_server_ip
-                    else:
-                        selection_pool = [ip['ip'] for ip in healthy_lb_ips_with_weights for _ in range(ip['weight'])]
-                        if selection_pool: chosen_ip = random.choice(selection_pool)
-
-                    logger.info(f"LB POLICY '{policy_name}': Algorithm chose IP: {chosen_ip}")
-
-                    if chosen_ip and actual_ip_on_cf != chosen_ip:
-                        monitoring_log.append({
-                            "timestamp": now_iso,
-                            "event_type": "LB_ROTATION",
-                            "policy_name": policy_name,
-                            "from_ip": actual_ip_on_cf,
-                            "to_ip": chosen_ip
-                        })
-                        await switch_dns_ip(context, policy, to_ip=chosen_ip)
-                        ip_to_set = chosen_ip
-                        logger.info(f"Switched DNS for '{policy_name}' to choice: {chosen_ip}")
-                    elif chosen_ip:
-                        logger.info(f"Algorithm choice resulted in the same IP ({chosen_ip}). No DNS change needed.")
-
-                    min_h, max_h = policy.get('rotation_min_hours', 1.0), policy.get('rotation_max_hours', policy.get('rotation_min_hours', 1.0))
-                    delay = random.uniform(min_h * 3600, max_h * 3600)
-                    next_rotation = now + timedelta(seconds=delay)
-                    policy_status['lb_next_rotation_time'] = next_rotation.isoformat()
-                    logger.info(f"Next rotation for '{policy_name}' scheduled for {next_rotation.strftime('%Y-%m-%d %H:%M:%S')}.")
-
-                policy_status['active_ip'] = ip_to_set
-
-                for rec_name in record_names:
-                    lb_active_ips_map[(zone_name, rec_name)] = ip_to_set
-
-            logger.info("--- [HEALTH CHECK] Stage 2: Processing Failover Policies ---")
-            failover_policies = [p for p in config.get("failover_policies", []) if p.get('enabled', True)]
-            for policy in failover_policies:
-                policy_name = policy.get('policy_name', 'Unnamed')
-                if not policy.get('enabled', True):
-                    continue
-
-                if policy.get('maintenance_mode', False):
-                    logger.info(f"Policy '{policy_name}' is in maintenance mode. Skipping alerts and actions.")
-                    status_data.setdefault(policy_name, {})['active_ip'] = get_text('messages.status_in_maintenance', 'fa')
-                    status_data[policy_name].pop('downtime_start', None)
-                    status_data[policy_name].pop('uptime_start', None)
-                    continue
-
-                record_names = policy.get('record_names', [])
-                zone_name = policy.get('zone_name')
-                record_key = (zone_name, record_names[0]) if record_names else None
-                is_hybrid_mode = record_key in lb_active_ips_map
-
-                if is_hybrid_mode:
-                    effective_primary_ip = lb_active_ips_map[record_key]
-                    backup_ips = policy.get('backup_ips', [])
-                    if effective_primary_ip in unknown_health_ips:
-                        logger.warning(
-                            f"Skipping hybrid Failover policy '{policy_name}' because health "
-                            f"is unknown for active IP '{effective_primary_ip}'."
-                        )
-                        continue
-                    is_lb_ip_online = health_results.get(effective_primary_ip, True)
-                    if not is_lb_ip_online:
-                        logger.warning(f"HYBRID FAILOVER: Active LB IP '{effective_primary_ip}' for '{policy_name}' is DOWN. Switching to Failover backups.")
-                        next_healthy_backup = next((ip for ip in backup_ips if health_results.get(ip) is True), None)
-                        if next_healthy_backup:
-                            monitoring_log.append({
-                                "timestamp": now_iso,
-                                "event_type": "FAILOVER",
-                                "policy_name": policy_name,
-                                "from_ip": effective_primary_ip,
-                                "to_ip": next_healthy_backup,
-                                "mode": "hybrid"
-                            })
-                            await switch_dns_ip(context, policy, to_ip=next_healthy_backup)
-
-                            recipients_to_notify = set(SUPER_ADMIN_IDS)
-                            recipient_key = f"__policy__{policy_name}"
-                            if recipient_key in recipients_map: recipients_to_notify.update(recipients_map[recipient_key])
-                            else: recipients_to_notify.update(recipients_map["__default__"])
-
-                            await send_notification(context, recipients_to_notify, 'messages.failover_notification_message', policy_name=policy_name, from_ip=effective_primary_ip, to_ip=next_healthy_backup, add_settings_button=True)
-                else:
-                    primary_ip_or_host = policy.get('primary_ip')
-                    backup_ips = policy.get('backup_ips', [])
-                    if not all([primary_ip_or_host, backup_ips, record_names, zone_name]):
-                        continue
-
-                    primary_ips_resolved = await resolve_dns_to_ips(primary_ip_or_host)
-                    if not primary_ips_resolved:
-                        logger.warning(f"Could not resolve primary hostname '{primary_ip_or_host}' for policy '{policy_name}'. Treating as offline.")
-                        is_primary_online = False
-                        primary_ip_to_use_for_notification = primary_ip_or_host
-                    else:
-                        primary_ip_to_use = primary_ips_resolved[0]
-                        if primary_ip_to_use in unknown_health_ips:
-                            logger.warning(
-                                f"Skipping Failover policy '{policy_name}' because health is "
-                                f"unknown for primary IP '{primary_ip_to_use}'."
-                            )
-                            continue
-                        is_primary_online = health_results.get(primary_ip_to_use, True)
-                        primary_ip_to_use_for_notification = primary_ip_to_use
-
-                    policy_status = status_data.setdefault(policy_name, {'critical_alert_sent': False, 'uptime_start': None, 'downtime_start': None})
-
-                    actual_ip_on_cf = await get_policy_current_dns_ip(policy)
-
-                    if not actual_ip_on_cf:
-                        logger.warning(f"Could not determine current IP for Failover policy '{policy_name}'. Skipping.")
-                        continue
-
-                    recipients_to_notify = set(SUPER_ADMIN_IDS)
-                    recipient_key = f"__policy__{policy_name}"
-                    if recipient_key in recipients_map: recipients_to_notify.update(recipients_map[recipient_key])
-                    else: recipients_to_notify.update(recipients_map["__default__"])
-
-                    pending_primary_change = policy.get('pending_primary_change') or {}
-                    pending_target_ip = pending_primary_change.get('to_ip')
-                    pending_requires_failback = bool(pending_primary_change.get('requires_failback', False))
-
-                    if pending_target_ip == primary_ip_or_host and not is_primary_online and not pending_requires_failback:
-                        if not mark_pending_primary_change_requires_failback(policy_name, primary_ip_or_host):
-                            logger.warning(
-                                f"PRIMARY CHANGE SYNC: Could not persist the DOWN state for "
-                                f"'{policy_name}'. Deferring DNS actions until the next check."
-                            )
-                            continue
-                        pending_primary_change['requires_failback'] = True
-                        pending_primary_change['primary_down_observed_at'] = now_iso
-                        pending_requires_failback = True
-                        logger.info(
-                            f"PRIMARY CHANGE SYNC: New primary '{primary_ip_or_host}' for "
-                            f"'{policy_name}' is DOWN. Future recovery will follow auto-failback "
-                            f"and the configured failback delay."
-                        )
-
-                    if pending_target_ip == primary_ip_or_host and is_primary_online and not pending_requires_failback:
-                        logger.info(
-                            f"PRIMARY CHANGE SYNC: Applying pending primary IP change for "
-                            f"'{policy_name}' to '{primary_ip_to_use}'."
-                        )
-                        updated_count = await switch_dns_ip(context, policy, to_ip=primary_ip_to_use)
-                        sync_status = await get_policy_dns_sync_status(policy, primary_ip_to_use)
-
-                        if sync_status.get('success'):
-                            change_cleared = clear_pending_primary_change(policy_name, primary_ip_or_host)
-                            if not change_cleared:
-                                logger.warning(
-                                    f"PRIMARY CHANGE SYNC: DNS was verified for '{policy_name}', "
-                                    "but a newer config change exists. The current pending state was preserved."
-                                )
-                                continue
-
-                            policy.pop('pending_primary_change', None)
-                            policy_status.pop('uptime_start', None)
-                            policy_status.pop('downtime_start', None)
-                            policy_status['critical_alert_sent'] = False
-                            monitoring_log.append({
-                                "timestamp": now_iso,
-                                "event_type": "PRIMARY_IP_CHANGE",
-                                "policy_name": policy_name,
-                                "from_ip": pending_primary_change.get('from_ip', '-'),
-                                "to_ip": primary_ip_to_use,
-                                "updated_records": updated_count,
-                                "total_records": sync_status.get('total_records', 0),
-                            })
-                            await send_notification(
-                                context,
-                                recipients_to_notify,
-                                'messages.primary_ip_change_applied_notification',
-                                policy_name=policy_name,
-                                from_ip=pending_primary_change.get('from_ip', '-'),
-                                to_ip=primary_ip_to_use,
-                                updated_count=updated_count,
-                                total_records=sync_status.get('total_records', 0),
-                                add_settings_button=True,
-                            )
-                            logger.info(
-                                f"PRIMARY CHANGE SYNC: Verified all "
-                                f"{sync_status.get('total_records', 0)} record(s) for '{policy_name}'."
-                            )
-                        else:
-                            logger.error(
-                                f"PRIMARY CHANGE SYNC: Verification failed for '{policy_name}'. "
-                                f"Mismatched records: {sync_status.get('mismatched_records', [])}; "
-                                f"missing names: {sync_status.get('missing_record_names', [])}; "
-                                f"error: {sync_status.get('error')}. The change remains pending for retry."
-                            )
-                        continue
-
-                    if is_primary_online:
-                        if policy_status.get('downtime_start') or policy_status.get('critical_alert_sent'):
-                             await send_notification(context, recipients_to_notify, 'messages.server_recovered_notification', policy_name=policy_name, ip=primary_ip_to_use_for_notification)
-
-                        policy_status['downtime_start'] = None
-                        policy_status['critical_alert_sent'] = False
-
-                        if actual_ip_on_cf != primary_ip_to_use:
-                            is_on_valid_backup = actual_ip_on_cf in backup_ips
-
-                            if not policy.get('auto_failback', True):
-                                policy_status.pop('uptime_start', None)
-                                logger.info(f"Primary IP for '{policy_name}' is online, but auto-failback is disabled. No action taken.")
-
-                            elif is_on_valid_backup:
-                                if not policy_status.get('uptime_start'):
-                                    policy_status['uptime_start'] = datetime.now().isoformat()
-                                    await send_notification(context, recipients_to_notify, 'messages.failback_alert_notification',
-                                                            policy_name=policy_name, primary_ip=primary_ip_to_use_for_notification,
-                                                            failback_minutes=policy.get('failback_minutes', 5.0))
-
-                                uptime_dt = datetime.fromisoformat(policy_status['uptime_start'])
-                                if (datetime.now() - uptime_dt) >= timedelta(minutes=policy.get('failback_minutes', 5.0)):
-                                    logger.info(f"FAILBACK TRIGGERED for '{policy_name}'. Switching to primary IP {primary_ip_to_use}.")
-                                    updated_count = await switch_dns_ip(context, policy, to_ip=primary_ip_to_use)
-                                    sync_status = await get_policy_dns_sync_status(policy, primary_ip_to_use)
-                                    if not sync_status.get('success'):
-                                        logger.error(
-                                            f"FAILBACK verification failed for '{policy_name}'. "
-                                            f"Mismatched records: {sync_status.get('mismatched_records', [])}; "
-                                            f"missing names: {sync_status.get('missing_record_names', [])}. "
-                                            "The next health check will retry."
-                                        )
-                                        continue
-
-                                    monitoring_log.append({
-                                        "timestamp": now_iso,
-                                        "event_type": "FAILBACK",
-                                        "policy_name": policy_name,
-                                        "from_ip": actual_ip_on_cf,
-                                        "to_ip": primary_ip_to_use,
-                                        "mode": "pending_primary_change" if pending_requires_failback else "standard",
-                                    })
-
-                                    if pending_target_ip == primary_ip_or_host and pending_requires_failback:
-                                        if not clear_pending_primary_change(policy_name, primary_ip_or_host):
-                                            logger.warning(
-                                                f"FAILBACK for '{policy_name}' was verified, but a newer "
-                                                "config change exists. Its pending state was preserved."
-                                            )
-                                            continue
-                                        policy.pop('pending_primary_change', None)
-                                        await send_notification(
-                                            context,
-                                            recipients_to_notify,
-                                            'messages.primary_ip_change_applied_notification',
-                                            policy_name=policy_name,
-                                            from_ip=pending_primary_change.get('from_ip', '-'),
-                                            to_ip=primary_ip_to_use,
-                                            updated_count=updated_count,
-                                            total_records=sync_status.get('total_records', 0),
-                                            add_settings_button=True,
-                                        )
-                                    else:
-                                        await send_notification(
-                                            context,
-                                            recipients_to_notify,
-                                            'messages.failback_executed_notification',
-                                            policy_name=policy_name,
-                                            primary_ip=primary_ip_to_use_for_notification,
-                                            add_settings_button=True,
-                                        )
-                                    policy_status.pop('uptime_start', None)
-
-                            else:
-                                logger.warning(f"SELF-HEALING: DNS for '{policy_name}' points to an invalid IP ({actual_ip_on_cf}) while primary is online. Correcting immediately.")
-                                monitoring_log.append({"timestamp": now_iso, "event_type": "FAILBACK", "policy_name": policy_name, "to_ip": primary_ip_to_use, "mode": "self-heal"})
-                                await switch_dns_ip(context, policy, to_ip=primary_ip_to_use)
-                                policy_status.pop('uptime_start', None)
-
-                        else:
-                            policy_status.pop('uptime_start', None)
-
-                    else:
-                        policy_status.pop('uptime_start', None)
-                        if actual_ip_on_cf in unknown_health_ips:
-                            logger.warning(
-                                f"Skipping Failover actions for '{policy_name}' because health "
-                                f"is unknown for the active DNS IP '{actual_ip_on_cf}'."
-                            )
-                            continue
-                        is_current_ip_online = health_results.get(actual_ip_on_cf, True)
-                        is_on_valid_backup = actual_ip_on_cf in backup_ips
-
-                        if is_current_ip_online and not is_on_valid_backup and actual_ip_on_cf != primary_ip_or_host:
-                            logger.warning(f"SELF-HEALING: DNS for '{policy_name}' points to an invalid IP ({actual_ip_on_cf}) while primary is offline. Finding a valid backup.")
-                            is_current_ip_online = False
-
-                        if is_current_ip_online and is_on_valid_backup:
-                            logger.info(f"Policy '{policy_name}' is stable on backup IP {actual_ip_on_cf}.")
-                            policy_status['downtime_start'] = None
-                            policy_status['critical_alert_sent'] = False
-
-                        else:
-                            if actual_ip_on_cf == primary_ip_to_use and not policy_status.get('downtime_start'):
-                                policy_status['downtime_start'] = datetime.now().isoformat()
-                                await send_notification(context, recipients_to_notify, 'messages.server_alert_notification',
-                                                        add_settings_button=True, policy_name=policy_name, ip=primary_ip_to_use_for_notification)
-
-                            downtime_start_str = policy_status.get('downtime_start')
-                            if downtime_start_str:
-                                downtime_dt = datetime.fromisoformat(downtime_start_str)
-                                elapsed_seconds = (datetime.now() - downtime_dt).total_seconds()
-                                required_seconds = policy.get("failover_minutes", 2.0) * 60
-                                if elapsed_seconds < required_seconds:
-                                    logger.info(f"'{policy_name}' is still within its grace period. Waiting...")
-                                    continue
-
-                            next_healthy_backup = next((ip for ip in backup_ips if health_results.get(ip) is True), None)
-                            unknown_backup_ips = [ip for ip in backup_ips if ip in unknown_health_ips]
-
-                            if not next_healthy_backup and unknown_backup_ips:
-                                logger.warning(
-                                    f"Deferring Failover decision for '{policy_name}' because "
-                                    f"backup health is unknown for: {unknown_backup_ips}"
-                                )
-                                continue
-
-                            if next_healthy_backup:
-                                if next_healthy_backup != actual_ip_on_cf:
-                                    logger.warning(f"FAILOVER TRIGGERED for '{policy_name}'. Switching from {actual_ip_on_cf} to {next_healthy_backup}.")
-                                    monitoring_log.append({"timestamp": now_iso, "event_type": "FAILOVER", "policy_name": policy_name, "from_ip": actual_ip_on_cf, "to_ip": next_healthy_backup, "mode": "standard"})
-                                    await switch_dns_ip(context, policy, to_ip=next_healthy_backup)
-                                    await send_notification(context, recipients_to_notify, 'messages.failover_notification_message',
-                                                            add_settings_button=True, policy_name=policy_name, from_ip=actual_ip_on_cf, to_ip=next_healthy_backup)
-                                policy_status['downtime_start'] = None
-                                policy_status['critical_alert_sent'] = False
-
-                            else:
-                                if not policy_status.get('critical_alert_sent', False):
-                                    logger.error(f"CRITICAL ALERT for '{policy_name}': Primary and all backup IPs are down.")
-                                    await send_notification(context, recipients_to_notify, 'messages.failover_notification_all_down',
-                                                            add_settings_button=True, policy_name=policy_name,
-                                                            primary_ip=primary_ip_to_use_for_notification, backup_ips=", ".join(backup_ips))
-                                    policy_status['critical_alert_sent'] = True
-                    pass
+                try:
+                    await process_failover(context, policy, health_results, resolved, dns, lb_active_ips_map)
+                except Exception:
+                    logger.exception("Failover failed: %s", policy.get('policy_name'))
 
             logger.info("--- [HEALTH CHECK] Stage 3: Processing Standalone Monitors ---")
 
@@ -3962,7 +3984,10 @@ async def health_check_job(context: ContextTypes.DEFAULT_TYPE):
             recipients_map = config.setdefault("notifications", {}).setdefault("recipients", {})
             recipients_map.setdefault("__default__", [])
 
+            live_config = load_config() or {}
             for monitor in standalone_monitors:
+                if monitor not in live_config.get('standalone_monitors', []):
+                    continue
                 if not monitor.get('enabled', True): continue
                 if '/' in str(monitor.get('ip', '')): continue
 
@@ -3973,38 +3998,13 @@ async def health_check_job(context: ContextTypes.DEFAULT_TYPE):
                 if not all([monitor_name, input_addr, port]):
                     continue
 
-                is_currently_online = True
-
-                if is_valid_ip(input_addr):
-                    if input_addr in unknown_health_ips:
-                        logger.warning(
-                            f"Skipping standalone monitor '{monitor_name}' because health "
-                            f"is unknown for '{input_addr}'."
-                        )
-                        continue
-                    is_currently_online = health_results.get(input_addr, True)
-                else:
-                    resolved_monitor_ips = await resolve_dns_to_ips(input_addr)
-                    if not resolved_monitor_ips:
-                        is_currently_online = False
-                        logger.warning(f"Monitor '{monitor_name}': Could not resolve domain '{input_addr}'. Treating as DOWN.")
-                    else:
-                        if any(ip in unknown_health_ips for ip in resolved_monitor_ips):
-                            logger.warning(
-                                f"Skipping standalone monitor '{monitor_name}' because one or "
-                                f"more resolved IP health results are unknown."
-                            )
-                            continue
-                        statuses = [health_results.get(rip, False) for rip in resolved_monitor_ips if rip in health_results]
-
-                        if statuses:
-                            is_currently_online = any(statuses)
-                        else:
-                            is_currently_online = True
-
+                ips = resolved.get(input_addr, [])
+                if not ips or any(ip not in health_results for ip in ips):
+                    continue
+                is_currently_online = any(health_results[ip] for ip in ips)
                 was_previously_online = context.bot_data['monitor_status'].get(monitor_name, True)
 
-                if (is_currently_online and not was_previously_online) or (not is_currently_online and was_previously_online):
+                if is_currently_online != was_previously_online and config.get('notifications', {}).get('enabled', True):
                     message_key = 'messages.monitor_up_alert' if is_currently_online else 'messages.monitor_down_alert'
                     recipients_to_notify = set(SUPER_ADMIN_IDS)
                     recipient_key = f"__monitor__{monitor_name}"
@@ -4029,7 +4029,6 @@ async def health_check_job(context: ContextTypes.DEFAULT_TYPE):
 
         finally:
             logger.info("--- [HEALTH CHECK] Finalizing job and saving logs. ---")
-            save_monitoring_log(monitoring_log)
             try:
                 await cidr_save_progress(context)
             except Exception as e:
@@ -4047,9 +4046,8 @@ async def manual_health_check_callback(update: Update, context: ContextTypes.DEF
 
     try:
         _, item_type, item_index_str = query.data.split('|')
-        item_index = int(item_index_str)
-
         config = load_config()
+        item_index = int(item_index_str) if item_type == 'monitor' else policy_position(config, item_type, item_index_str)
         items_to_check = []
         policy_name = "N/A"
         policy = {}
@@ -4077,6 +4075,8 @@ async def manual_health_check_callback(update: Update, context: ContextTypes.DEF
 
             elif item_type == 'lb':
                 for item in policy.get('ips', []):
+                    if not item.get("enabled", True):
+                        continue
                     items_to_check.append({
                         'value': item.get('value'),
                         'type': item.get('type', 'ip'),
@@ -4084,42 +4084,36 @@ async def manual_health_check_callback(update: Update, context: ContextTypes.DEF
                     })
 
         final_ips_to_check = []
+        resolved = {}
         for item in items_to_check:
-            if item.get('type') == 'hostname':
-                resolved_ips = await resolve_dns_to_ips(item['value'])
-                for ip in resolved_ips:
-                    final_ips_to_check.append({'ip': ip, 'group': item['group']})
-            elif item.get('type') == 'ip':
-                final_ips_to_check.append({'ip': item['value'], 'group': item['group']})
+            value = item['value']
+            if value not in resolved:
+                resolved[value] = await resolve_dns_to_ips(value)
+            for ip in resolved[value]:
+                final_ips_to_check.append({'ip': ip, 'group': item['group']})
 
         if not final_ips_to_check:
             await query.edit_message_text(get_text('messages.manual_check_no_ips', lang))
             return
 
-        monitoring_groups = config.get("monitoring_groups", {})
+        checks = await gather_all_ips_to_check(config, resolved)
+        requested = {}
+        for item in items_to_check:
+            for ip in resolved[item['value']]:
+                if ip in checks:
+                    requested[ip] = checks[ip]
+                else:
+                    spec = _probe_spec(policy, config.get('monitoring_groups', {}).get(item['group']))
+                    if spec:
+                        port, nodes, threshold = spec
+                        requested[ip] = {'ip': ip, 'ports': {port: [(nodes, threshold)]}}
+        health, _, _ = await perform_health_checks(context, requested, current_health_cycle(config))
         results = []
-
-        for ip_info in final_ips_to_check:
-            ip = ip_info.get('ip')
-            if not ip: continue
-
-            group_name = ip_info.get('group')
-            check_details = {
-                "check_port": policy.get("check_port"),
-                "check_type": policy.get("check_type", "tcp"),
-                "check_path": policy.get("check_path", "/"),
-                "check_protocol": policy.get("check_protocol", "https")
-            }
-
-            if group_name and group_name in monitoring_groups:
-                group_data = monitoring_groups[group_name]
-                check_details.update({"nodes": group_data.get("nodes", []), "threshold": group_data.get("threshold", 1)})
-            elif group_name:
-                logger.warning(f"Monitoring group '{group_name}' not found for '{policy_name}'.")
-
-            is_online, _ = await get_ip_health_with_cache(context, ip, check_details)
-            status_text = get_text('messages.manual_check_status_online', lang) if is_online else get_text('messages.manual_check_status_offline', lang)
-            results.append(get_text('messages.manual_check_result_item', lang, ip=ip, status=status_text))
+        for ip in dict.fromkeys(item['ip'] for item in final_ips_to_check):
+            value = health.get(ip)
+            key = 'online' if value is True else 'offline' if value is False else 'unknown'
+            status_text = get_text('messages.manual_check_status_' + key, lang)
+            results.append(get_text('messages.manual_check_result_item', lang, ip=escape_html(ip), status=status_text))
 
         result_text = get_text('messages.manual_check_results_header', lang, policy_name=escape_html(policy_name)) + "\n".join(results)
 
@@ -4128,7 +4122,7 @@ async def manual_health_check_callback(update: Update, context: ContextTypes.DEF
             back_to_source_callback = "monitors_menu"
             back_to_source_text_key = 'buttons.back_to_list'
         else:
-            back_to_source_callback = f"{item_type}_policy_view|{item_index}"
+            back_to_source_callback = f"{item_type}_policy_view|{item_index_str}"
             back_to_source_text_key = 'buttons.back_to_policy_details'
 
         buttons.append([InlineKeyboardButton(get_text(back_to_source_text_key, lang), callback_data=back_to_source_callback)])
@@ -4154,6 +4148,29 @@ def clean_old_monitoring_logs(context: ContextTypes.DEFAULT_TYPE = None):
         retention_days = config.get("log_retention_days", 30)
         max_mb = config.get("monitoring_log_max_size_mb", 25)
         logger.info(f"Cleaned up {len(log) - len(compacted)} monitoring log entries (retention={retention_days} days, max_size={max_mb} MB).")
+
+def report_uptime(log, start, end):
+    """Weight status by elapsed time, not by the number of transition events."""
+    events = {}
+    for item in log:
+        if item.get('event_type') != 'IP_STATUS' or not item.get('ip'):
+            continue
+        stamp = _safe_parse_timestamp(item.get('timestamp'))
+        if stamp and stamp <= end:
+            events.setdefault(item['ip'], []).append((max(stamp, start), item.get('status')))
+    stats = {}
+    for ip, history in events.items():
+        history.sort(key=lambda row: row[0])
+        known = up = 0
+        for (stamp, status), (until, _) in zip(history, history[1:] + [(end, None)]):
+            if status in ('UP', 'DOWN'):
+                seconds = (until - stamp).total_seconds()
+                known += seconds
+                if status == 'UP':
+                    up += seconds
+        if known:
+            stats[ip] = f'{100 * up / known:.2f}'
+    return stats
 
 async def send_daily_report_job(context: ContextTypes.DEFAULT_TYPE):
     """Generates and sends the daily monitoring report to all admins."""
@@ -4228,20 +4245,11 @@ async def send_daily_report_job(context: ContextTypes.DEFAULT_TYPE):
                     } for ip, seconds in ip_durations_seconds.items()
                 }
 
-    uptime_stats = {}
-    ip_status_events = [e for e in recent_events if e['event_type'] == 'IP_STATUS']
-
-    if ip_status_events:
-        unique_ips_in_log = sorted(list(set(e['ip'] for e in ip_status_events)))
-        for ip in unique_ips_in_log:
-            ip_specific_log = [e for e in ip_status_events if e['ip'] == ip]
-            if ip_specific_log:
-                up_checks = sum(1 for e in ip_specific_log if e['status'] == 'UP')
-                uptime_percent = (up_checks / len(ip_specific_log)) * 100
-                uptime_stats[ip] = f"{uptime_percent:.2f}"
-
+    uptime_stats = report_uptime(log, cutoff_date, now)
     config = load_config()
-    all_admin_ids = set(config.get("notifications", {}).get("chat_ids", [])) | SUPER_ADMIN_IDS
+    if not config or not config.get('notifications', {}).get('enabled', True):
+        return
+    all_admin_ids = set(config.get('notifications', {}).get('recipients', {}).get('__default__', [])) | SUPER_ADMIN_IDS
     user_data = await context.application.persistence.get_user_data()
 
     for chat_id in all_admin_ids:
@@ -4304,11 +4312,13 @@ async def display_records_for_selection(update: Update, context: ContextTypes.DE
     policy_type = context.user_data.get('editing_policy_type') if is_editing else context.user_data.get('add_policy_type')
 
     try:
-        if is_editing or context.user_data.get('editing_policy_type'):
+        if is_editing:
             policy_index = context.user_data['edit_policy_index']
             config = load_config()
             policy_list_key = 'load_balancer_policies' if context.user_data.get('editing_policy_type') == 'lb' else 'failover_policies'
             policy = config[policy_list_key][policy_index]
+            if policy.get('policy_id') != context.user_data.get('edit_policy_id'):
+                raise KeyError('policy_id')
             account_nickname, zone_name = policy['account_nickname'], policy['zone_name']
             provider = get_policy_provider(policy)
         else:
@@ -4320,7 +4330,8 @@ async def display_records_for_selection(update: Update, context: ContextTypes.DE
         if query: await query.edit_message_text(get_text('messages.session_expired_error', lang))
         return
 
-    if 'policy_all_records' not in context.user_data or context.user_data.get('current_selection_zone') != zone_name:
+    selection_key = (provider, account_nickname, zone_name, selection_purpose)
+    if 'policy_all_records' not in context.user_data or context.user_data.get('selection_key') != selection_key:
         if query: await query.edit_message_text(get_text('messages.fetching_records', lang))
         token = get_account_token(provider, account_nickname)
         if not token:
@@ -4341,6 +4352,7 @@ async def display_records_for_selection(update: Update, context: ContextTypes.DE
             record_types = ['A', 'AAAA']
         context.user_data['policy_all_records'] = [r for r in all_records_raw if str(r.get('type', '')).upper() in record_types]
         context.user_data['current_selection_zone'] = zone_name
+        context.user_data['selection_key'] = selection_key
 
     all_records = context.user_data.get('policy_all_records', [])
     selected_records = context.user_data.get('policy_selected_records', [])
@@ -4465,7 +4477,7 @@ async def display_countries_for_selection(update: Update, context: ContextTypes.
         back_button_callback = "groups_menu"
         back_button_text = get_text('buttons.back_to_list', lang)
     else:
-        policy_index = context.user_data.get('edit_policy_index')
+        policy_index = context.user_data.get('edit_policy_id')
         if policy_index is None:
             await send_or_edit(update, context, get_text('messages.session_expired_error', lang))
             return
@@ -4740,13 +4752,13 @@ async def lb_force_rotate_callback(update: Update, context: ContextTypes.DEFAULT
     lang = get_user_lang(context)
 
     try:
-        policy_index = int(query.data.split('|')[1])
         config = load_config()
+        policy_index = policy_position(config, 'lb', query.data.split('|')[1])
         policy = config['load_balancer_policies'][policy_index]
         policy_name = policy.get('policy_name')
 
-        if policy_name and 'health_status' in context.bot_data and policy_name in context.bot_data['health_status']:
-            context.bot_data['health_status'][policy_name].pop('lb_next_rotation_time', None)
+        if policy_name and 'health_status' in context.bot_data and policy['policy_id'] in context.bot_data['health_status']:
+            context.bot_data['health_status'][policy['policy_id']].pop('lb_next_rotation_time', None)
             logger.info(f"User forced a rotation for policy '{policy_name}'. Next rotation time cleared.")
 
             await query.answer(get_text('messages.rotation_triggered', lang, default="Rotation triggered. Please wait a moment for the next health check cycle to apply it."), show_alert=True)
@@ -4878,7 +4890,7 @@ async def clone_policy_start_callback(update: Update, context: ContextTypes.DEFA
 
         context.user_data['clone_info'] = {
             'type': policy_type,
-            'index': int(policy_index_str)
+            'index': policy_index_str
         }
 
         context.user_data['state'] = 'awaiting_clone_name'
@@ -4902,9 +4914,8 @@ async def toggle_maintenance_callback(update: Update, context: ContextTypes.DEFA
 
     try:
         _, policy_type, policy_index_str = query.data.split('|')
-        policy_index = int(policy_index_str)
-
         config = load_config()
+        policy_index = policy_position(config, policy_type, policy_index_str)
         policy_list_key = "load_balancer_policies" if policy_type == 'lb' else "failover_policies"
 
         policy = config[policy_list_key][policy_index]
@@ -4916,10 +4927,7 @@ async def toggle_maintenance_callback(update: Update, context: ContextTypes.DEFA
 
         save_config(config)
 
-        if not new_status:
-            if 'health_status' in context.bot_data and policy_name in context.bot_data['health_status']:
-                context.bot_data['health_status'][policy_name].pop('active_ip', None)
-                logger.info(f"Cleared cached status for '{policy_name}' after exiting maintenance mode.")
+        reset_policy_health_status(context, policy['policy_id'])
 
         if new_status:
             await query.answer(get_text('messages.maintenance_mode_enabled', lang, policy_name=policy_name), show_alert=True)
@@ -5112,6 +5120,9 @@ async def policy_add_select_group_callback(update: Update, context: ContextTypes
 
     config = load_config()
 
+    if group_name not in config.get('monitoring_groups', {}):
+        await query.edit_message_text(get_text('messages.session_expired_error', lang))
+        return
     if policy_type == 'failover':
         policy_data['primary_monitoring_group'] = group_name
         policy_data['backup_monitoring_group'] = group_name
@@ -5142,7 +5153,11 @@ async def policy_change_group_start_callback(update: Update, context: ContextTyp
     await query.answer()
     lang = get_user_lang(context)
 
-    monitoring_type = query.data.split('|', 1)[1]
+    parts = query.data.split('|')
+    monitoring_type = parts[1]
+    if len(parts) != 3 or parts[2] != context.user_data.get('edit_policy_id'):
+        await query.edit_message_text(get_text('messages.session_expired_error', lang))
+        return
     context.user_data['monitoring_type'] = monitoring_type
 
     config = load_config()
@@ -5153,7 +5168,7 @@ async def policy_change_group_start_callback(update: Update, context: ContextTyp
         return
 
     policy_type = context.user_data.get('editing_policy_type')
-    policy_index = context.user_data.get('edit_policy_index')
+    policy_index = context.user_data.get('edit_policy_id')
     back_button_cb = f"{policy_type}_policy_edit|{policy_index}"
 
     buttons = [[InlineKeyboardButton(name, callback_data=f"policy_change_group_execute|{name}")] for name in sorted(groups.keys())]
@@ -5176,6 +5191,8 @@ async def policy_change_group_execute_callback(update: Update, context: ContextT
 
         config = load_config()
 
+        if new_group_name not in config.get('monitoring_groups', {}):
+            raise KeyError(new_group_name)
         if policy_type == 'failover':
             policy = config['failover_policies'][policy_index]
             group_field_name = f"{monitoring_type}_monitoring_group"
@@ -5192,7 +5209,10 @@ async def policy_change_group_execute_callback(update: Update, context: ContextT
             policy.pop('monitoring_nodes', None)
             policy.pop('threshold', None)
 
+        if policy.get('policy_id') != context.user_data.get('edit_policy_id'):
+            raise KeyError('policy_id')
         save_config(config)
+        reset_policy_health_status(context, policy['policy_id'])
 
         await query.answer(get_text('messages.monitoring_group_updated', lang, monitoring_type=monitoring_type, group_name=new_group_name), show_alert=True)
     except (IndexError, KeyError):
@@ -5350,6 +5370,14 @@ async def group_delete_execute_callback(update: Update, context: ContextTypes.DE
         group_name = query.data.split('|', 1)[1]
         config = load_config()
         if group_name in config.get("monitoring_groups", {}):
+            items = (config.get('failover_policies', []) + config.get('load_balancer_policies', [])
+                     + config.get('standalone_monitors', []))
+            if any(item.get(field) == group_name for item in items
+                   for field in ('monitoring_group', 'primary_monitoring_group', 'backup_monitoring_group')):
+                await query.edit_message_text(get_text('messages.group_in_use', lang),
+                                              reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                                                  get_text('buttons.back_to_list', lang), callback_data='groups_menu')]]))
+                return
             del config["monitoring_groups"][group_name]
             save_config(config)
             await query.answer(get_text('messages.group_deleted_success', lang, group_name=escape_html(group_name)), show_alert=True)
@@ -5920,7 +5948,8 @@ async def generate_report_callback(update: Update, context: ContextTypes.DEFAULT
 
         recent_events = [e for e in log if datetime.fromisoformat(e['timestamp']) >= cutoff_date]
 
-        if not recent_events:
+        uptime_stats = report_uptime(log, cutoff_date, now)
+        if not recent_events and not uptime_stats:
             buttons = [[InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data="reporting_menu")]]
             await query.edit_message_text(get_text('messages.no_events_found', lang, days=days), reply_markup=InlineKeyboardMarkup(buttons), parse_mode="HTML")
             return
@@ -5928,18 +5957,6 @@ async def generate_report_callback(update: Update, context: ContextTypes.DEFAULT
         failover_events = [e for e in recent_events if e['event_type'] == 'FAILOVER']
         failback_events = [e for e in recent_events if e['event_type'] == 'FAILBACK']
         lb_rotations = [e for e in recent_events if e['event_type'] == 'LB_ROTATION']
-
-        uptime_stats = {}
-        ip_status_events = [e for e in recent_events if e['event_type'] == 'IP_STATUS']
-        if ip_status_events:
-            unique_ips_in_log = sorted(list(set(e['ip'] for e in ip_status_events)))
-            for ip in unique_ips_in_log:
-                ip_specific_log = [e for e in ip_status_events if e['ip'] == ip]
-                if ip_specific_log:
-                    up_checks = sum(1 for e in ip_specific_log if e['status'] == 'UP')
-                    total_checks = len(ip_specific_log)
-                    uptime_percent = (up_checks / total_checks) * 100 if total_checks > 0 else 100
-                    uptime_stats[ip] = f"{uptime_percent:.2f}"
 
         lb_duration_stats = {}
         if lb_rotations:
@@ -6049,8 +6066,8 @@ async def lb_policy_change_algo_callback(update: Update, context: ContextTypes.D
     lang = get_user_lang(context)
 
     try:
-        policy_index = int(query.data.split('|')[1])
         config = load_config()
+        policy_index = policy_position(config, 'lb', query.data.split('|')[1])
         policy = config['load_balancer_policies'][policy_index]
 
         current_algo = policy.get('rotation_algorithm', 'random')
@@ -6059,9 +6076,9 @@ async def lb_policy_change_algo_callback(update: Update, context: ContextTypes.D
         config['load_balancer_policies'][policy_index]['rotation_algorithm'] = new_algo
 
         policy_name = policy.get('policy_name')
-        if policy_name and 'health_status' in context.bot_data and policy_name in context.bot_data['health_status']:
-            if 'wrr_state' in context.bot_data['health_status'][policy_name]:
-                del context.bot_data['health_status'][policy_name]['wrr_state']
+        if policy_name and 'health_status' in context.bot_data and policy['policy_id'] in context.bot_data['health_status']:
+            if 'wrr_state' in context.bot_data['health_status'][policy['policy_id']]:
+                del context.bot_data['health_status'][policy['policy_id']]['wrr_state']
                 logger.info(f"Cleared WRR state for policy '{policy_name}' due to algorithm change.")
 
         save_config(config)
@@ -6235,36 +6252,9 @@ async def policy_confirm_nodes_callback(update: Update, context: ContextTypes.DE
         await send_or_edit(update, context, get_text('messages.session_expired_error', lang))
         return
 
-    config = load_config()
-
-    try:
-        if policy_type == 'lb':
-            config['load_balancer_policies'][policy_index]['monitoring_nodes'] = selected_nodes
-        else:
-            if monitoring_type == 'primary':
-                config['failover_policies'][policy_index]['primary_monitoring_nodes'] = selected_nodes
-            else:
-                config['failover_policies'][policy_index]['backup_monitoring_nodes'] = selected_nodes
-    except IndexError:
-        await send_or_edit(update, context, get_text('messages.session_expired_error', lang))
-        return
-
     if not selected_nodes:
-        if policy_type == 'lb':
-            config['load_balancer_policies'][policy_index].pop('threshold', None)
-        elif monitoring_type == 'primary':
-            config['failover_policies'][policy_index].pop('primary_threshold', None)
-        else:
-            config['failover_policies'][policy_index].pop('backup_threshold', None)
-
-        save_config(config)
-        await query.answer("All monitoring nodes for this group have been cleared.", show_alert=True)
-
-        view_callback = lb_policy_edit_callback if policy_type == 'lb' else failover_policy_edit_callback
-        await view_callback(update, context)
+        await query.edit_message_text(get_text('messages.threshold_invalid_message', lang))
         return
-
-    save_config(config)
     context.user_data['awaiting_threshold'] = True
 
     type_text_key = f'messages.monitoring_type_{monitoring_type}'
@@ -6382,7 +6372,13 @@ async def policy_confirm_records_callback(update: Update, context: ContextTypes.
             policy_list_key = 'load_balancer_policies' if policy_type == 'lb' else 'failover_policies'
 
             try:
-                config[policy_list_key][policy_index]['record_names'] = selected_short_names
+                edited = config[policy_list_key][policy_index]
+                if edited.get('policy_id') != context.user_data.get('edit_policy_id'):
+                    await send_or_edit(update, context, get_text('messages.session_expired_error', lang))
+                    return
+                edited['record_names'] = selected_short_names
+                edited.pop('dns_retry', None)
+                edited.pop('record_ids', None)
                 save_config(config)
 
                 current_policy = config[policy_list_key][policy_index]
@@ -6393,76 +6389,9 @@ async def policy_confirm_records_callback(update: Update, context: ContextTypes.
             policy_type_display = "LB" if policy_type == 'lb' else "Failover"
             await send_or_edit(update, context, get_text('messages.policy_records_updated', lang, policy_type=policy_type_display))
 
-            if policy_type == 'failover':
-                best_ip_to_use = current_policy.get('primary_ip')
-                backup_ips = current_policy.get('backup_ips', [])
-                check_port = current_policy.get('check_port')
+            if policy_type == 'failover' and current_policy.get('enabled', True) and not current_policy.get('maintenance_mode'):
+                await check_one_policy(context, current_policy)
 
-                mon_group_name = current_policy.get('primary_monitoring_group')
-                mon_group = config.get('monitoring_groups', {}).get(mon_group_name, {})
-                nodes = mon_group.get('nodes', [])
-                threshold = mon_group.get('threshold', 1)
-
-                check_details = {
-                    'check_port': check_port,
-                    'nodes': nodes,
-                    'threshold': threshold
-                }
-
-                await send_or_edit(update, context, get_text('messages.checking_primary_health', lang, ip=best_ip_to_use))
-
-                is_primary_up, _ = await get_ip_health_with_cache(context, best_ip_to_use, check_details)
-
-                if is_primary_up:
-                    await send_or_edit(update, context, get_text('messages.primary_online_applying', lang, ip=best_ip_to_use))
-                else:
-                    if backup_ips:
-                        await send_or_edit(update, context, get_text('messages.primary_down_checking_backups', lang, count=len(backup_ips)))
-                        found_backup = False
-
-                        for bip in backup_ips:
-                            is_backup_up, _ = await get_ip_health_with_cache(context, bip, check_details)
-                            if is_backup_up:
-                                best_ip_to_use = bip
-                                found_backup = True
-                                await send_or_edit(update, context, get_text('messages.backup_online_applying', lang, ip=bip))
-                                break
-
-                        if not found_backup:
-                            await send_or_edit(update, context, get_text('messages.all_backups_down_force_primary', lang))
-                    else:
-                        await send_or_edit(update, context, get_text('messages.primary_down_no_backup', lang))
-
-                provider = get_policy_provider(current_policy)
-                token = get_account_token(provider, account_nickname)
-                cached_records = context.user_data.get('policy_all_records', [])
-                zone_name = context.user_data.get('current_selection_zone') or current_policy.get('zone_name')
-
-                if best_ip_to_use and token and zone_name:
-                    zone_identifier = zone_name
-                    if provider == 'cloudflare':
-                        all_zones_fetched = await get_all_zones(token)
-                        zone_identifier = next((z['id'] for z in all_zones_fetched if z['name'] == zone_name), None)
-
-                    if zone_identifier:
-                        update_count = 0
-                        for short_name in selected_short_names:
-                            full_name = zone_name if short_name == '@' else f"{short_name}.{zone_name}"
-                            target_record = next((r for r in cached_records if r['name'] == full_name), None)
-
-                            if target_record and target_record.get('content') != best_ip_to_use:
-                                 res = await update_provider_record(provider, token, zone_identifier, target_record, best_ip_to_use)
-                                 if res.get('success') is not False:
-                                     update_count += 1
-                                 else:
-                                     logger.error(f"Initial DNS sync failed for {full_name}: {res.get('errors', [{}])[0].get('message', 'Unknown error')}")
-
-                        if update_count > 0:
-                            await send_or_edit(update, context, get_text('messages.ip_sync_success', lang, count=update_count, ip=best_ip_to_use))
-                    else:
-                        await send_or_edit(update, context, get_text('messages.error_zone_id_missing', lang))
-
-            await asyncio.sleep(1)
             for key in ['is_editing_policy_records', 'policy_all_records', 'policy_selected_records', 'current_selection_zone']:
                 context.user_data.pop(key, None)
             if policy_type == 'lb':
@@ -6474,29 +6403,6 @@ async def policy_confirm_records_callback(update: Update, context: ContextTypes.
         else:
             data = context.user_data['new_policy_data']
             data['record_names'] = selected_short_names
-
-            if policy_type == 'failover':
-                target_ip_to_sync = data.get('primary_ip')
-                account_nickname = data.get('account_nickname')
-                provider = data.get('provider', 'cloudflare')
-                token = get_account_token(provider, account_nickname)
-                cached_records = context.user_data.get('policy_all_records', [])
-                zone_name = context.user_data.get('current_selection_zone')
-
-                if target_ip_to_sync and token and zone_name:
-                     await send_or_edit(update, context, get_text('messages.setting_initial_records', lang))
-
-                     zone_identifier = zone_name
-                     if provider == 'cloudflare':
-                         all_zones_fetched = await get_all_zones(token)
-                         zone_identifier = next((z['id'] for z in all_zones_fetched if z['name'] == zone_name), None)
-
-                     if zone_identifier:
-                         for short_name in selected_short_names:
-                            full_name = zone_name if short_name == '@' else f"{short_name}.{zone_name}"
-                            target_record = next((r for r in cached_records if r['name'] == full_name), None)
-                            if target_record and target_record.get('content') != target_ip_to_sync:
-                                await update_provider_record(provider, token, zone_identifier, target_record, target_ip_to_sync)
 
             for key in ['policy_all_records', 'policy_selected_records', 'current_selection_zone']:
                 context.user_data.pop(key, None)
@@ -6531,13 +6437,14 @@ async def failover_policy_toggle_failback_callback(update: Update, context: Cont
     lang = get_user_lang(context)
 
     try:
-        policy_index = int(query.data.split('|')[1])
         config = load_config()
+        policy_index = policy_position(config, 'failover', query.data.split('|')[1])
         if config is None: raise IndexError
 
         is_failback_enabled = config['failover_policies'][policy_index].get('auto_failback', True)
 
         config['failover_policies'][policy_index]['auto_failback'] = not is_failback_enabled
+        reset_policy_health_status(context, config['failover_policies'][policy_index]['policy_id'])
         save_config(config)
 
         policy_name = config['failover_policies'][policy_index].get('policy_name', 'N/A')
@@ -6560,13 +6467,14 @@ async def failover_policy_toggle_callback(update: Update, context: ContextTypes.
     lang = get_user_lang(context)
 
     try:
-        policy_index = int(query.data.split('|')[1])
         config = load_config()
+        policy_index = policy_position(config, 'failover', query.data.split('|')[1])
         if config is None: raise IndexError
 
         is_enabled = config['failover_policies'][policy_index].get('enabled', True)
 
         config['failover_policies'][policy_index]['enabled'] = not is_enabled
+        reset_policy_health_status(context, config['failover_policies'][policy_index]['policy_id'])
         save_config(config)
 
         policy_name = config['failover_policies'][policy_index].get('policy_name', 'N/A')
@@ -6584,23 +6492,17 @@ async def failover_policy_toggle_callback(update: Update, context: ContextTypes.
         await query.edit_message_text(get_text('messages.error_generic_request', lang))
 
 async def sync_now_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    Runs the health check job once to update the status, and then runs the sync
-    function on demand from a button press. It handles the callback query correctly
-    to avoid timeouts and shows the final policy list.
-    """
+    """Run a single health-validated synchronization."""
     query = update.callback_query
-    await query.answer(text="Starting health check and sync...", show_alert=False)
+    if not is_admin(update):
+        await query.answer(get_text('messages.not_a_super_admin', get_user_lang(context)), show_alert=True)
+        return
+    await query.answer()
 
     try:
-        await query.edit_message_text("⏳ Step 1/2: Running an immediate health check...")
+        await query.edit_message_text(get_text('messages.manual_check_in_progress', get_user_lang(context)))
         await health_check_job(context)
-
-        await query.edit_message_text("⏳ Step 2/2: Syncing DNS records with the latest status...")
-        await sync_dns_with_config(context)
-
-        await query.edit_message_text("✅ Sync complete!")
-        await asyncio.sleep(1)
+        await status_command(update, context)
 
     except Exception as e:
         logger.error(f"An error occurred during sync_now_callback: {e}", exc_info=True)
@@ -6609,8 +6511,6 @@ async def sync_now_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         return
-
-    await settings_failover_policies_callback(update, context)
 
 async def start_node_selection_for_new_failover(update: Update, context: ContextTypes.DEFAULT_TYPE, monitoring_type: str):
     """Transitions a new failover policy creation to the node selection stage."""
@@ -6622,6 +6522,7 @@ async def start_node_selection_for_new_failover(update: Update, context: Context
         save_config(config)
         new_policy_index = len(config['failover_policies']) - 1
         context.user_data['edit_policy_index'] = new_policy_index
+        context.user_data['edit_policy_id'] = config['failover_policies'][new_policy_index]['policy_id']
 
         for key in ['add_policy_step', 'new_policy_data', 'add_policy_type']:
             context.user_data.pop(key, None)
@@ -7192,12 +7093,14 @@ async def _handle_state_awaiting_clone_name(update: Update, context: ContextType
             return
 
         policy_list_key = "load_balancer_policies" if policy_type == 'lb' else "failover_policies"
-        original_policy = config[policy_list_key][policy_index]
+        original_policy = config[policy_list_key][policy_position(config, policy_type, policy_index)]
         cloned_policy = copy.deepcopy(original_policy)
 
         original_name = cloned_policy.get('policy_name', 'N/A')
         cloned_policy['policy_name'] = new_name
         cloned_policy['enabled'] = False
+        for key in ('policy_id', 'pending_primary_change', 'dns_retry'):
+            cloned_policy.pop(key, None)
 
         config[policy_list_key].append(cloned_policy)
         save_config(config)
@@ -7328,7 +7231,8 @@ async def _handle_state_edit_policy_field(update: Update, context: ContextTypes.
     policy_type = context.user_data.get('editing_policy_type')
     policy_index = context.user_data.get('edit_policy_index')
 
-    if policy_index is None or not policy_type:
+    if (policy_index is None or not policy_type or context.user_data.get('edit_field_policy_id')
+            != context.user_data.get('edit_policy_id')):
         await send_or_edit(update, context, get_text('messages.session_expired_error', lang))
         return
 
@@ -7365,12 +7269,15 @@ async def _handle_state_edit_policy_field(update: Update, context: ContextTypes.
 
             config = load_config()
             policy = config['load_balancer_policies'][policy_index]
+            if policy.get('policy_id') != context.user_data.get('edit_policy_id'):
+                await send_or_edit(update, context, get_text('messages.session_expired_error', lang))
+                return
             policy_name = policy.get('policy_name')
             policy.update({'rotation_min_hours': min_h, 'rotation_max_hours': max_h})
             save_config(config)
 
-            if policy_name and 'health_status' in context.bot_data and policy_name in context.bot_data['health_status']:
-                context.bot_data['health_status'][policy_name].pop('lb_next_rotation_time', None)
+            if policy_name and 'health_status' in context.bot_data and policy['policy_id'] in context.bot_data['health_status']:
+                context.bot_data['health_status'][policy['policy_id']].pop('lb_next_rotation_time', None)
                 logger.info(f"Reset 'lb_next_rotation_time' for policy '{policy_name}' due to interval change.")
 
             await send_or_edit(update, context, get_text('messages.policy_field_updated', lang, field=get_text('field_names.rotation_interval_hours', lang)))
@@ -7404,14 +7311,29 @@ async def _handle_state_edit_policy_field(update: Update, context: ContextTypes.
         config = load_config()
         policy_list_key = 'load_balancer_policies' if policy_type == 'lb' else 'failover_policies'
         policy_to_update = config[policy_list_key][policy_index]
+        if policy_to_update.get('policy_id') != context.user_data.get('edit_policy_id'):
+            await send_or_edit(update, context, get_text('messages.session_expired_error', lang))
+            return
         old_value = policy_to_update.get(field)
+        if field == 'policy_name' and old_value != value_to_save:
+            if any(p.get('policy_name') == value_to_save for key in ('failover_policies', 'load_balancer_policies')
+                   for p in config.get(key, [])):
+                raise ValueError(get_text('messages.clone_name_exists', lang))
+            recipients = config.get('notifications', {}).get('recipients', {})
+            old_key = f'__policy__{old_value}'
+            if old_key in recipients:
+                recipients[f'__policy__{value_to_save}'] = recipients.pop(old_key)
         policy_to_update[field] = value_to_save
 
+        if field in ('check_port', 'backup_ips', 'primary_ip') and old_value != value_to_save:
+            reset_policy_health_status(context, policy_to_update['policy_id'])
         if policy_type == 'failover' and field == 'primary_ip' and old_value != value_to_save:
+            policy_to_update.pop('dns_retry', None)
             existing_pending = policy_to_update.get('pending_primary_change') or {}
             policy_to_update['pending_primary_change'] = {
                 "from_ip": existing_pending.get('from_ip', old_value),
                 "to_ip": value_to_save,
+                "revision": secrets.token_hex(8),
                 "changed_at": datetime.now().isoformat(),
                 "requires_failback": False,
             }
@@ -7419,7 +7341,6 @@ async def _handle_state_edit_policy_field(update: Update, context: ContextTypes.
 
         if policy_type == 'failover' and field == 'primary_ip' and old_value != value_to_save:
             policy_name = policy_to_update.get('policy_name', 'Unnamed')
-            reset_policy_health_status(context, policy_name)
             logger.info(
                 f"Primary IP for policy '{policy_name}' changed from '{old_value}' "
                 f"to '{value_to_save}'. DNS sync is pending until the next valid health check."
@@ -7502,20 +7423,22 @@ async def _handle_state_awaiting_threshold(update: Update, context: ContextTypes
         policy_index = context.user_data.get('edit_policy_index')
         monitoring_type = context.user_data.get('monitoring_type')
 
+        policy = find_policy(config, context.user_data.get('edit_policy_id'))
+        if not policy:
+            await send_or_edit(update, context, get_text('messages.session_expired_error', lang))
+            return
+        group = f"manual_{secrets.token_hex(4)}"
+        config.setdefault('monitoring_groups', {})[group] = {'nodes': selected_nodes, 'threshold': threshold}
         if policy_type == 'lb':
-            config['load_balancer_policies'][policy_index]['monitoring_nodes'] = selected_nodes
-            config['load_balancer_policies'][policy_index]['threshold'] = threshold
-        elif policy_type == 'failover':
-            if is_wizard_flow or monitoring_type == 'primary':
-                config['failover_policies'][policy_index]['primary_monitoring_nodes'] = selected_nodes
-                config['failover_policies'][policy_index]['primary_threshold'] = threshold
-            if is_wizard_flow:
-                config['failover_policies'][policy_index]['backup_monitoring_nodes'] = selected_nodes
-                config['failover_policies'][policy_index]['backup_threshold'] = threshold
-            elif monitoring_type == 'backup':
-                 config['failover_policies'][policy_index]['backup_monitoring_nodes'] = selected_nodes
-                 config['failover_policies'][policy_index]['backup_threshold'] = threshold
-
+            policy['monitoring_group'] = group
+            policy.pop('monitoring_nodes', None)
+            policy.pop('threshold', None)
+        else:
+            for role in (('primary', 'backup') if is_wizard_flow else (monitoring_type,)):
+                policy[role + '_monitoring_group'] = group
+                policy.pop(role + '_monitoring_nodes', None)
+                policy.pop(role + '_threshold', None)
+        policy_index = policy['policy_id']
         save_config(config)
 
         for key in ['editing_policy_type', 'edit_policy_index', 'monitoring_type', 'policy_selected_nodes']:
@@ -8708,6 +8631,32 @@ def _hcloud_admin_check(func):
         return await func(update, context, *args, **kwargs)
     return wrapper
 
+def hcloud_confirmation(context, action):
+    """Issue a one-use, account-bound callback for a specific resource and operation."""
+    token, account = hcloud_account_token(context)
+    now = time.time()
+    pending = context.user_data.setdefault('hcloud_confirmations', {})
+    for key, entry in list(pending.items()):
+        if now - entry['created'] > 600:
+            pending.pop(key)
+    nonce = secrets.token_hex(8)
+    pending[nonce] = {'action': action, 'account': account, 'created': now,
+                      'token_hash': hcloud_token_hash(token) if token else None}
+    return action.split('|', 1)[0] + '|' + nonce
+
+async def hcloud_consume_confirmation(update, context):
+    query = update.callback_query
+    route, _, nonce = query.data.partition('|')
+    token, account = hcloud_account_token(context)
+    entry = context.user_data.get('hcloud_confirmations', {}).pop(nonce, None)
+    if (not entry or not token or entry['account'] != account or entry['token_hash'] != hcloud_token_hash(token)
+            or entry['action'].split('|', 1)[0] != route or time.time() - entry['created'] > 600):
+        await query.answer(get_text('messages.hcloud_confirmation_expired', get_user_lang(context)), show_alert=True)
+        return None
+    await query.answer()
+    await hcloud_commit_confirmation(update, context)
+    return entry['action']
+
 def create_hcloud_handler(original_handler):
     """Factory to create admin-checked hcloud callback handlers."""
     async def wrapped_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -8721,7 +8670,7 @@ def create_hcloud_handler(original_handler):
             return
         data = update.callback_query.data if update.callback_query else ''
         if data == 'hcloud_menu' or data.startswith(('hcloud_account|', 'hcloud_servers')):
-            for name in ('hcloud_create', 'hcloud_purchase', 'hcloud_restore_pending', 'hcloud_rescale_pending', 'hcloud_search_pending'):
+            for name in ('hcloud_confirmations', 'hcloud_ip_delete_pending', 'hcloud_create', 'hcloud_purchase', 'hcloud_restore_pending', 'hcloud_rescale_pending', 'hcloud_search_pending'):
                 context.user_data.pop(name, None)
             if str(context.user_data.get('state', '')).startswith('awaiting_hcloud_'):
                 context.user_data.pop('state', None)
@@ -8774,16 +8723,18 @@ async def hcloud_confirm_callback(update: Update, context: ContextTypes.DEFAULT_
         warning_key = 'messages.hcloud_danger_action_confirm'
     text = get_text(warning_key, lang, action=action_name, server=server_name)
     buttons = [
-        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f"hcloud_action|{action}|{server_id}")],
+        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=hcloud_confirmation(context, f"hcloud_action|{action}|{server_id}"))],
         [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f"hcloud_server|{server_id}")]
     ]
     await send_or_edit(update, context, text, InlineKeyboardMarkup(buttons))
 
 async def hcloud_action_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    action_data = await hcloud_consume_confirmation(update, context)
+    if not action_data:
+        return
     lang = get_user_lang(context)
-    _, action, server_id = query.data.split('|', 2)
+    _, action, server_id = action_data.split('|', 2)
     token, _ = hcloud_account_token(context)
     res = await hcloud_server_action(token, server_id, action)
     action_name = escape_html(hcloud_action_label(action, lang))
@@ -8810,31 +8761,33 @@ async def hcloud_delete_confirm_callback(update: Update, context: ContextTypes.D
     server_name = escape_html((server or {}).get('name', server_id))
     if server and hcloud_server_delete_protected(server):
         buttons = [
-            [InlineKeyboardButton(get_text('buttons.hcloud_disable_server_protection', lang), callback_data=f"hcloud_server_unprotect_delete|{server_id}")],
+            [InlineKeyboardButton(get_text('buttons.hcloud_disable_server_protection', lang), callback_data=hcloud_confirmation(context, f"hcloud_server_unprotect_delete|{server_id}"))],
             [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f"hcloud_server|{server_id}")]
         ]
         await send_or_edit(update, context, get_text('messages.hcloud_delete_server_protected', lang, server=server_name), InlineKeyboardMarkup(buttons))
         return
     text = get_text('messages.hcloud_delete_server_confirm', lang, server=server_name)
     buttons = [
-        [InlineKeyboardButton(get_text('buttons.hcloud_delete_server_confirm', lang), callback_data=f"hcloud_delete_server|{server_id}")],
+        [InlineKeyboardButton(get_text('buttons.hcloud_delete_server_confirm', lang), callback_data=hcloud_confirmation(context, f"hcloud_delete_server|{server_id}"))],
         [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f"hcloud_server|{server_id}")]
     ]
     await send_or_edit(update, context, text, InlineKeyboardMarkup(buttons))
 
 async def hcloud_server_unprotect_delete_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    action_data = await hcloud_consume_confirmation(update, context)
+    if not action_data:
+        return
     lang = get_user_lang(context)
     token, _ = hcloud_account_token(context)
-    server_id = query.data.split('|', 1)[1]
+    server_id = action_data.split('|', 1)[1]
     res = await hcloud_change_protection(token, server_id, False)
     res = await hcloud_wait_action(token, res)
     if res.get('success'):
         server = await hcloud_get_server(token, server_id)
         server_name = escape_html((server or {}).get('name', server_id))
         buttons = [
-            [InlineKeyboardButton(get_text('buttons.hcloud_delete_server_confirm', lang), callback_data=f"hcloud_delete_server|{server_id}")],
+            [InlineKeyboardButton(get_text('buttons.hcloud_delete_server_confirm', lang), callback_data=hcloud_confirmation(context, f"hcloud_delete_server|{server_id}"))],
             [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f"hcloud_server|{server_id}")]
         ]
         await send_or_edit(update, context, get_text('messages.hcloud_server_unprotect_delete_success', lang, server=server_name), InlineKeyboardMarkup(buttons))
@@ -8843,16 +8796,18 @@ async def hcloud_server_unprotect_delete_callback(update: Update, context: Conte
 
 async def hcloud_delete_server_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    action_data = await hcloud_consume_confirmation(update, context)
+    if not action_data:
+        return
     lang = get_user_lang(context)
     token, _ = hcloud_account_token(context)
-    server_id = query.data.split('|', 1)[1]
+    server_id = action_data.split('|', 1)[1]
 
     server = await hcloud_get_server(token, server_id)
     if server and hcloud_server_delete_protected(server):
         server_name = escape_html(server.get('name', server_id))
         buttons = [
-            [InlineKeyboardButton(get_text('buttons.hcloud_disable_server_protection', lang), callback_data=f"hcloud_server_unprotect_delete|{server_id}")],
+            [InlineKeyboardButton(get_text('buttons.hcloud_disable_server_protection', lang), callback_data=hcloud_confirmation(context, f"hcloud_server_unprotect_delete|{server_id}"))],
             [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f"hcloud_server|{server_id}")]
         ]
         await send_or_edit(update, context, get_text('messages.hcloud_delete_server_protected', lang, server=server_name), InlineKeyboardMarkup(buttons))
@@ -8866,7 +8821,7 @@ async def hcloud_delete_server_callback(update: Update, context: ContextTypes.DE
         err = str(res.get('error', 'Unknown error'))
         if 'protect' in err.lower():
             buttons = [
-                [InlineKeyboardButton(get_text('buttons.hcloud_disable_server_protection', lang), callback_data=f"hcloud_server_unprotect_delete|{server_id}")],
+                [InlineKeyboardButton(get_text('buttons.hcloud_disable_server_protection', lang), callback_data=hcloud_confirmation(context, f"hcloud_server_unprotect_delete|{server_id}"))],
                 [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f"hcloud_server|{server_id}")]
             ]
             await send_or_edit(update, context, get_text('messages.hcloud_delete_server_protected', lang, server=escape_html(server_id)), InlineKeyboardMarkup(buttons))
@@ -8922,16 +8877,18 @@ async def hcloud_rebuild_confirm_callback(update: Update, context: ContextTypes.
     server_name = escape_html((server or {}).get('name', server_id))
     text = get_text('messages.hcloud_rebuild_confirm', lang, server=server_name, image=escape_html(image))
     buttons = [
-        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f"hcloud_rebuild|{server_id}|{image}")],
+        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=hcloud_confirmation(context, f"hcloud_rebuild|{server_id}|{image}"))],
         [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f"hcloud_server|{server_id}")]
     ]
     await send_or_edit(update, context, text, InlineKeyboardMarkup(buttons))
 
 async def hcloud_rebuild_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    action_data = await hcloud_consume_confirmation(update, context)
+    if not action_data:
+        return
     lang = get_user_lang(context)
-    _, server_id, image = query.data.split('|', 2)
+    _, server_id, image = action_data.split('|', 2)
     token, _ = hcloud_account_token(context)
     res = await hcloud_rebuild_server(token, server_id, image)
     if res.get('success'):
@@ -8973,20 +8930,21 @@ async def hcloud_rescale_confirm_callback(update, context):
         await hcloud_list_error(update, context, get_text(f'messages.{issue}', lang), f'hcloud_server|{sid}')
         return
     context.user_data['hcloud_rescale_pending'] = {'account': account, 'server': sid, 'type': type_name, 'created': time.time()}
-    buttons = [[InlineKeyboardButton(get_text('buttons.hcloud_rescale_keep_disk', lang), callback_data=f'hcloud_rescale|{sid}|{type_name}|0')]]
+    buttons = [[InlineKeyboardButton(get_text('buttons.hcloud_rescale_keep_disk', lang), callback_data=hcloud_confirmation(context, f'hcloud_rescale|{sid}|{type_name}|0'))]]
     if target.get('disk', 0) > server.get('disk', 0):
-        buttons.append([InlineKeyboardButton(get_text('buttons.hcloud_rescale_upgrade_disk', lang), callback_data=f'hcloud_rescale|{sid}|{type_name}|1')])
+        buttons.append([InlineKeyboardButton(get_text('buttons.hcloud_rescale_upgrade_disk', lang), callback_data=hcloud_confirmation(context, f'hcloud_rescale|{sid}|{type_name}|1'))])
     buttons.append([InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f'hcloud_server|{sid}')])
     await send_or_edit(update, context, get_text('messages.hcloud_rescale_confirm', lang, server_type=escape_html(type_name)), InlineKeyboardMarkup(buttons))
 
 async def hcloud_rescale_callback(update, context):
-    await hcloud_answer(update)
+    action_data = await hcloud_consume_confirmation(update, context)
+    if not action_data:
+        return
     lang = get_user_lang(context)
-    _, sid, type_name, upgrade = update.callback_query.data.split('|')
+    _, sid, type_name, upgrade = action_data.split('|')
     token, account = hcloud_account_token(context)
     pending = context.user_data.get('hcloud_rescale_pending') or {}
     if (pending.get('account'), pending.get('server'), pending.get('type')) != (account, sid, type_name) or time.time() - pending.get('created', 0) > 600:
-        await hcloud_list_error(update, context, get_text('messages.hcloud_confirmation_expired', lang))
         return
     context.user_data.pop('hcloud_rescale_pending', None)
     server = await hcloud_get_server(token, sid)
@@ -9055,7 +9013,7 @@ async def hcloud_server_snapshots_callback(update: Update, context: ContextTypes
     lines = [get_text('messages.hcloud_server_snapshots_header', lang, server=escape_html(str(server_name)))]
     if total_pages > 1:
         lines.append(get_text('messages.hcloud_page_indicator', lang, page=page + 1, total=total_pages))
-    buttons = [[InlineKeyboardButton(get_text('buttons.hcloud_create_snapshot_now', lang), callback_data=f"hcloud_snapshot_create|{server_id}")]]
+    buttons = [[InlineKeyboardButton(get_text('buttons.hcloud_create_snapshot_now', lang), callback_data=hcloud_confirmation(context, f"hcloud_snapshot_create|{server_id}"))]]
     if not snapshots:
         lines.append(get_text('messages.hcloud_no_server_snapshots', lang))
     for img in page_items:
@@ -9094,18 +9052,20 @@ async def hcloud_snapshot_callback(update: Update, context: ContextTypes.DEFAULT
     if server_id != '0':
         buttons.append([InlineKeyboardButton(get_text('buttons.hcloud_restore_image', lang), callback_data=f'hcloud_restore_preview|{server_id}|{image_id}')])
     if prot:
-        buttons.append([InlineKeyboardButton(get_text('buttons.hcloud_disable_snapshot_protection', lang), callback_data=f"hcloud_snapshot_protect|{image_id}|{server_id}|0")])
+        buttons.append([InlineKeyboardButton(get_text('buttons.hcloud_disable_snapshot_protection', lang), callback_data=hcloud_confirmation(context, f"hcloud_snapshot_protect|{image_id}|{server_id}|0"))])
     else:
-        buttons.append([InlineKeyboardButton(get_text('buttons.hcloud_enable_snapshot_protection', lang), callback_data=f"hcloud_snapshot_protect|{image_id}|{server_id}|1")])
+        buttons.append([InlineKeyboardButton(get_text('buttons.hcloud_enable_snapshot_protection', lang), callback_data=hcloud_confirmation(context, f"hcloud_snapshot_protect|{image_id}|{server_id}|1"))])
     buttons.append([InlineKeyboardButton(get_text('buttons.hcloud_delete_snapshot', lang), callback_data=f"hcloud_snapshot_delete_confirm|{image_id}|{server_id}")])
     buttons.append([InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data=back)])
     await send_or_edit(update, context, text, InlineKeyboardMarkup(buttons))
 
 async def hcloud_snapshot_create_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    action_data = await hcloud_consume_confirmation(update, context)
+    if not action_data:
+        return
     lang = get_user_lang(context)
-    server_id = query.data.split('|', 1)[1]
+    server_id = action_data.split('|', 1)[1]
     token, _ = hcloud_account_token(context)
     res = await hcloud_create_server_snapshot(token, server_id)
     if res.get('success'):
@@ -9121,23 +9081,25 @@ async def hcloud_snapshot_delete_confirm_callback(update: Update, context: Conte
     _, image_id, server_id = query.data.split('|', 2)
     back = "hcloud_snapshots" if server_id == "0" else f"hcloud_server_snapshots|{server_id}"
     buttons = [
-        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f"hcloud_snapshot_delete|{image_id}|{server_id}")],
+        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=hcloud_confirmation(context, f"hcloud_snapshot_delete|{image_id}|{server_id}"))],
         [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=back)]
     ]
     await send_or_edit(update, context, get_text('messages.hcloud_snapshot_delete_confirm', lang), InlineKeyboardMarkup(buttons))
 
 async def hcloud_snapshot_delete_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    action_data = await hcloud_consume_confirmation(update, context)
+    if not action_data:
+        return
     lang = get_user_lang(context)
-    _, image_id, server_id = query.data.split('|', 2)
+    _, image_id, server_id = action_data.split('|', 2)
     token, _ = hcloud_account_token(context)
     back = "hcloud_snapshots" if server_id == "0" else f"hcloud_server_snapshots|{server_id}"
 
     image = await hcloud_get_image(token, image_id)
     if image and hcloud_image_delete_protected(image):
         buttons = [
-            [InlineKeyboardButton(get_text('buttons.hcloud_disable_snapshot_protection', lang), callback_data=f"hcloud_snapshot_unprotect|{image_id}|{server_id}")],
+            [InlineKeyboardButton(get_text('buttons.hcloud_disable_snapshot_protection', lang), callback_data=hcloud_confirmation(context, f"hcloud_snapshot_unprotect|{image_id}|{server_id}"))],
             [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=back)]
         ]
         await send_or_edit(update, context, get_text('messages.hcloud_snapshot_delete_protected', lang), InlineKeyboardMarkup(buttons))
@@ -9150,7 +9112,7 @@ async def hcloud_snapshot_delete_callback(update: Update, context: ContextTypes.
         err = str(res.get('error', 'Unknown error'))
         if 'protect' in err.lower():
             buttons = [
-                [InlineKeyboardButton(get_text('buttons.hcloud_disable_snapshot_protection', lang), callback_data=f"hcloud_snapshot_unprotect|{image_id}|{server_id}")],
+                [InlineKeyboardButton(get_text('buttons.hcloud_disable_snapshot_protection', lang), callback_data=hcloud_confirmation(context, f"hcloud_snapshot_unprotect|{image_id}|{server_id}"))],
                 [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=back)]
             ]
             await send_or_edit(update, context, get_text('messages.hcloud_snapshot_delete_protected', lang), InlineKeyboardMarkup(buttons))
@@ -9160,9 +9122,11 @@ async def hcloud_snapshot_delete_callback(update: Update, context: ContextTypes.
 
 async def hcloud_snapshot_unprotect_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    action_data = await hcloud_consume_confirmation(update, context)
+    if not action_data:
+        return
     lang = get_user_lang(context)
-    _, image_id, server_id = query.data.split('|', 2)
+    _, image_id, server_id = action_data.split('|', 2)
     token, _ = hcloud_account_token(context)
     back = "hcloud_snapshots" if server_id == "0" else f"hcloud_server_snapshots|{server_id}"
 
@@ -9170,7 +9134,7 @@ async def hcloud_snapshot_unprotect_callback(update: Update, context: ContextTyp
     res = await hcloud_wait_action(token, res)
     if res.get('success'):
         buttons = [
-            [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f"hcloud_snapshot_delete|{image_id}|{server_id}")],
+            [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=hcloud_confirmation(context, f"hcloud_snapshot_delete|{image_id}|{server_id}"))],
             [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=back)]
         ]
         text = get_text('messages.hcloud_snapshot_unprotect_success', lang)
@@ -9181,9 +9145,11 @@ async def hcloud_snapshot_unprotect_callback(update: Update, context: ContextTyp
 
 async def hcloud_snapshot_protect_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    action_data = await hcloud_consume_confirmation(update, context)
+    if not action_data:
+        return
     lang = get_user_lang(context)
-    _, image_id, server_id, enabled = query.data.split('|', 3)
+    _, image_id, server_id, enabled = action_data.split('|', 3)
     token, _ = hcloud_account_token(context)
     res = await hcloud_change_image_protection(token, image_id, enabled == '1')
     if res.get('success'):
@@ -9331,16 +9297,18 @@ async def hcloud_server_firewall_attach_confirm_callback(update: Update, context
     lang = get_user_lang(context)
     _, server_id, firewall_id = query.data.split('|', 2)
     buttons = [
-        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f"hcloud_server_firewall_attach|{server_id}|{firewall_id}")],
+        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=hcloud_confirmation(context, f"hcloud_server_firewall_attach|{server_id}|{firewall_id}"))],
         [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f"hcloud_server_firewalls|{server_id}")]
     ]
     await send_or_edit(update, context, get_text('messages.hcloud_firewall_attach_confirm', lang), InlineKeyboardMarkup(buttons))
 
 async def hcloud_server_firewall_attach_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    action_data = await hcloud_consume_confirmation(update, context)
+    if not action_data:
+        return
     lang = get_user_lang(context)
-    _, server_id, firewall_id = query.data.split('|', 2)
+    _, server_id, firewall_id = action_data.split('|', 2)
     token, _ = hcloud_account_token(context)
     res = await hcloud_apply_firewall_to_server(token, firewall_id, server_id)
     if res.get('success'):
@@ -9355,16 +9323,18 @@ async def hcloud_server_firewall_detach_confirm_callback(update: Update, context
     lang = get_user_lang(context)
     _, server_id, firewall_id = query.data.split('|', 2)
     buttons = [
-        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f"hcloud_server_firewall_detach|{server_id}|{firewall_id}")],
+        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=hcloud_confirmation(context, f"hcloud_server_firewall_detach|{server_id}|{firewall_id}"))],
         [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f"hcloud_server_firewalls|{server_id}")]
     ]
     await send_or_edit(update, context, get_text('messages.hcloud_firewall_detach_confirm', lang), InlineKeyboardMarkup(buttons))
 
 async def hcloud_server_firewall_detach_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    action_data = await hcloud_consume_confirmation(update, context)
+    if not action_data:
+        return
     lang = get_user_lang(context)
-    _, server_id, firewall_id = query.data.split('|', 2)
+    _, server_id, firewall_id = action_data.split('|', 2)
     token, _ = hcloud_account_token(context)
     res = await hcloud_remove_firewall_from_server(token, firewall_id, server_id)
     if res.get('success'):
@@ -9412,16 +9382,18 @@ async def hcloud_fip_assign_confirm_callback(update: Update, context: ContextTyp
     if not await hcloud_validate_assignment(update, context, 'floating', floating_ip_id, server_id):
         return
     buttons = [
-        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f"hcloud_fip_assign|{floating_ip_id}|{server_id}")],
+        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=hcloud_confirmation(context, f"hcloud_fip_assign|{floating_ip_id}|{server_id}"))],
         [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f"hcloud_fip|{floating_ip_id}")]
     ]
     await send_or_edit(update, context, get_text('messages.hcloud_fip_assign_confirm', lang), InlineKeyboardMarkup(buttons))
 
 async def hcloud_fip_assign_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    action_data = await hcloud_consume_confirmation(update, context)
+    if not action_data:
+        return
     lang = get_user_lang(context)
-    _, floating_ip_id, server_id = query.data.split('|', 2)
+    _, floating_ip_id, server_id = action_data.split('|', 2)
     if not await hcloud_validate_assignment(update, context, 'floating', floating_ip_id, server_id):
         return
     token, _ = hcloud_account_token(context)
@@ -9438,16 +9410,18 @@ async def hcloud_fip_unassign_confirm_callback(update: Update, context: ContextT
     lang = get_user_lang(context)
     floating_ip_id = query.data.split('|', 1)[1]
     buttons = [
-        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f"hcloud_fip_unassign|{floating_ip_id}")],
+        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=hcloud_confirmation(context, f"hcloud_fip_unassign|{floating_ip_id}"))],
         [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f"hcloud_fip|{floating_ip_id}")]
     ]
     await send_or_edit(update, context, get_text('messages.hcloud_fip_unassign_confirm', lang), InlineKeyboardMarkup(buttons))
 
 async def hcloud_fip_unassign_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    action_data = await hcloud_consume_confirmation(update, context)
+    if not action_data:
+        return
     lang = get_user_lang(context)
-    floating_ip_id = query.data.split('|', 1)[1]
+    floating_ip_id = action_data.split('|', 1)[1]
     token, _ = hcloud_account_token(context)
     res = await hcloud_floating_ip_action(token, floating_ip_id, 'unassign')
     if res.get('success'):
@@ -9485,9 +9459,9 @@ async def hcloud_primary_ip_callback(update: Update, context: ContextTypes.DEFAU
         buttons.append([InlineKeyboardButton(get_text('buttons.hcloud_unassign_primary_ip', lang), callback_data=f"hcloud_primary_unassign_confirm|{primary_ip_id}")])
     buttons.append([InlineKeyboardButton(get_text('buttons.hcloud_assign_primary_ip', lang), callback_data=f"hcloud_primary_assign_select|{primary_ip_id}")])
     if protected:
-        buttons.append([InlineKeyboardButton(get_text('buttons.hcloud_disable_primary_protection', lang), callback_data=f"hcloud_primary_protect|{primary_ip_id}|0")])
+        buttons.append([InlineKeyboardButton(get_text('buttons.hcloud_disable_primary_protection', lang), callback_data=hcloud_confirmation(context, f"hcloud_primary_protect|{primary_ip_id}|0"))])
     else:
-        buttons.append([InlineKeyboardButton(get_text('buttons.hcloud_enable_primary_protection', lang), callback_data=f"hcloud_primary_protect|{primary_ip_id}|1")])
+        buttons.append([InlineKeyboardButton(get_text('buttons.hcloud_enable_primary_protection', lang), callback_data=hcloud_confirmation(context, f"hcloud_primary_protect|{primary_ip_id}|1"))])
     buttons.append([InlineKeyboardButton(get_text('buttons.hcloud_delete_ip', lang), callback_data=f"hcloud_primary_delete_confirm|{primary_ip_id}")])
     buttons.append([InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data="hcloud_primary_ips")])
     await send_or_edit(update, context, text, InlineKeyboardMarkup(buttons))
@@ -9538,16 +9512,18 @@ async def hcloud_primary_assign_confirm_callback(update: Update, context: Contex
     if not await hcloud_validate_assignment(update, context, 'primary', primary_ip_id, server_id):
         return
     buttons = [
-        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f"hcloud_primary_assign|{primary_ip_id}|{server_id}")],
+        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=hcloud_confirmation(context, f"hcloud_primary_assign|{primary_ip_id}|{server_id}"))],
         [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f"hcloud_server_primary_ips|{server_id}")]
     ]
     await send_or_edit(update, context, get_text('messages.hcloud_primary_assign_confirm', lang), InlineKeyboardMarkup(buttons))
 
 async def hcloud_primary_assign_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    action_data = await hcloud_consume_confirmation(update, context)
+    if not action_data:
+        return
     lang = get_user_lang(context)
-    _, primary_ip_id, server_id = query.data.split('|', 2)
+    _, primary_ip_id, server_id = action_data.split('|', 2)
     if not await hcloud_validate_assignment(update, context, 'primary', primary_ip_id, server_id):
         return
     token, _ = hcloud_account_token(context)
@@ -9567,16 +9543,18 @@ async def hcloud_primary_unassign_confirm_callback(update: Update, context: Cont
     server_id = parts[2] if len(parts) > 2 else None
     cancel_callback = f"hcloud_server_primary_ips|{server_id}" if server_id else f"hcloud_primary_ip|{primary_ip_id}"
     buttons = [
-        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f"hcloud_primary_unassign|{primary_ip_id}|{server_id or ''}")],
+        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=hcloud_confirmation(context, f"hcloud_primary_unassign|{primary_ip_id}|{server_id or ''}"))],
         [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=cancel_callback)]
     ]
     await send_or_edit(update, context, get_text('messages.hcloud_primary_unassign_confirm', lang), InlineKeyboardMarkup(buttons))
 
 async def hcloud_primary_unassign_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    action_data = await hcloud_consume_confirmation(update, context)
+    if not action_data:
+        return
     lang = get_user_lang(context)
-    parts = query.data.split('|')
+    parts = action_data.split('|')
     primary_ip_id = parts[1]
     server_id = parts[2] if len(parts) > 2 and parts[2] else None
     token, _ = hcloud_account_token(context)
@@ -9590,9 +9568,11 @@ async def hcloud_primary_unassign_callback(update: Update, context: ContextTypes
 
 async def hcloud_primary_protect_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    action_data = await hcloud_consume_confirmation(update, context)
+    if not action_data:
+        return
     lang = get_user_lang(context)
-    _, primary_ip_id, enabled = query.data.split('|', 2)
+    _, primary_ip_id, enabled = action_data.split('|', 2)
     token, _ = hcloud_account_token(context)
     res = await hcloud_change_primary_ip_protection(token, primary_ip_id, enabled == '1')
     if res.get('success'):
@@ -9811,15 +9791,14 @@ async def hcloud_create_confirm_callback(update, context):
     data = context.user_data.get('hcloud_create') or {}
     review = data.get('_review') or {}
     nonce = update.callback_query.data.split('|')[-1]
-    if data.get('_account') != account or review.get('nonce') != nonce or time.time() - review.get('created', 0) > 600:
-        await hcloud_list_error(update, context, get_text('messages.hcloud_confirmation_expired', lang))
+    if (not token or review.get('token_hash') != hcloud_token_hash(token) or data.get('_account') != account
+            or review.get('nonce') != nonce or time.time() - review.get('created', 0) > 600):
         return
-    # Remove review immediately, while retaining the draft if the API rejects it.
     data.pop('_review', None)
+    await hcloud_commit_confirmation(update, context)
     try:
         types, keys, result = await asyncio.gather(hcloud_get_server_types(token),
                                                  hcloud_get_collection(token, '/ssh_keys', 'ssh_keys'), hcloud_get_pricing(token))
-        # Named system images can exist for both architectures; resolve the matching numeric ID.
         if str(data['image']).isdigit():
             image = await hcloud_get_image(token, data['image'])
         else:
@@ -9850,7 +9829,7 @@ async def hcloud_create_confirm_callback(update, context):
     else:
         text = get_text('messages.hcloud_create_failed', lang, error=escape_html(res.get('error', 'Unknown error')))
     buttons = [[InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data='hcloud_servers')]]
-    if not res.get('success'):
+    if not res.get('success') and not res.get('uncertain'):
         buttons.insert(0, [InlineKeyboardButton(get_text('buttons.hcloud_try_another_location', lang), callback_data='hcloud_create_location_retry')])
     await hcloud_send_result(update, context, res, text, InlineKeyboardMarkup(buttons))
 
@@ -10116,7 +10095,7 @@ async def monitor_toggle_enabled_callback(update: Update, context: ContextTypes.
 SETTINGS_BACKUP_VERSION = 1
 SETTINGS_BACKUP_TYPE = "cfbot_settings_backup"
 SETTINGS_BACKUP_EXCLUDED_KEYS = {
-    "runtime_state", "health_status", "monitor_status", "nodes_cache", "temporary_state"
+    "runtime_state", "health_status", "monitor_status", "nodes_cache", "temporary_state", "dns_retry", "pending_primary_change"
 }
 SETTINGS_BACKUP_SENSITIVE_KEYWORDS = ("token", "api_key", "apikey", "secret", "password", "private_key")
 
@@ -10381,7 +10360,17 @@ async def settings_import_apply_callback(update: Update, context: ContextTypes.D
         return
     current_config = load_config() or {}
     backup_path = _settings_make_pre_import_backup(current_config)
+    if not backup_path:
+        await send_or_edit(update, context, get_text('messages.backup_failed_safe', lang))
+        return
     new_config = _settings_apply_import(current_config, incoming_config, mode)
+    for key in ('failover_policies', 'load_balancer_policies'):
+        for policy in new_config.get(key, []):
+            prior = find_policy(current_config, policy.get('policy_id'))
+            if not prior or policy_version(prior) != policy_version(policy):
+                policy.pop('dns_retry', None)
+                policy.pop('pending_primary_change', None)
+                policy.pop('policy_id', None)
     save_config(new_config)
     await reschedule_health_check_job(context.application, get_health_check_interval_seconds(new_config), first_seconds=15)
     context.user_data.pop('settings_import_pending_config', None)
@@ -10504,7 +10493,7 @@ async def settings_failover_policies_callback(update: Update, context: ContextTy
             safe_name = escape_html(policy.get('policy_name', 'N/A'))
             safe_ip = escape_html(policy.get('primary_ip', 'N/A'))
             policies_text += f"<b>{i+1}. {safe_name}</b>\n<code>{safe_ip}</code>\n\n"
-            buttons.append([InlineKeyboardButton(f"{i+1}. {policy.get('policy_name', 'N/A')}", callback_data=f"failover_policy_view|{i}")])
+            buttons.append([InlineKeyboardButton(f"{i+1}. {policy.get('policy_name', 'N/A')}", callback_data=f"failover_policy_view|{policy['policy_id']}")])
 
     text = get_text('messages.policies_list_menu', lang, policies_text=policies_text)
     buttons.append([InlineKeyboardButton(get_text('buttons.add_policy', lang), callback_data="failover_policy_add_start")])
@@ -10631,7 +10620,7 @@ async def display_lb_ip_management_menu(update: Update, context: ContextTypes.DE
             ])
 
     buttons.append([InlineKeyboardButton(get_text('buttons.add_new_ip', lang), callback_data="lb_ip_add_start")])
-    buttons.append([InlineKeyboardButton(get_text('buttons.back_to_edit_menu_button', lang), callback_data=f"lb_policy_edit|{policy_index}")])
+    buttons.append([InlineKeyboardButton(get_text('buttons.back_to_edit_menu_button', lang), callback_data=f"lb_policy_edit|{policy['policy_id']}")])
 
     await send_or_edit(update, context, "\n".join(message_parts), reply_markup=InlineKeyboardMarkup(buttons))
 
@@ -10674,7 +10663,7 @@ async def lb_ip_list_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, fo
             buttons.append([InlineKeyboardButton(button_text, callback_data=f"lb_ip_select|{original_index}")])
 
     buttons.append([InlineKeyboardButton(get_text('buttons.add_new_ip', lang), callback_data="lb_ip_add_start")])
-    buttons.append([InlineKeyboardButton(get_text('buttons.back_to_edit_menu_button', lang), callback_data=f"lb_policy_edit|{policy_index}")])
+    buttons.append([InlineKeyboardButton(get_text('buttons.back_to_edit_menu_button', lang), callback_data=f"lb_policy_edit|{policy['policy_id']}")])
 
     await send_or_edit(update, context, message, reply_markup=InlineKeyboardMarkup(buttons), parse_mode="HTML", force_new_message=force_new_message)
 
@@ -11111,35 +11100,27 @@ async def lb_policy_edit_callback(update: Update, context: ContextTypes.DEFAULT_
     lang = get_user_lang(context)
 
     try:
-        policy_index = context.user_data.get('edit_policy_index')
-        if policy_index is None and query and '|' in query.data:
-            policy_index = int(query.data.split('|')[1])
-
-        if policy_index is None:
-            await context.bot.send_message(chat_id=update.effective_chat.id, text=get_text('messages.session_expired_error', lang))
-            return
-
-        context.user_data['edit_policy_index'] = policy_index
-        context.user_data['editing_policy_type'] = 'lb'
         config = load_config()
+        policy_index = select_policy(context, query, config, 'lb')
         policy = config['load_balancer_policies'][policy_index]
+        policy_id = policy['policy_id']
         current_algo = policy.get('rotation_algorithm', 'random')
         algo_name_display = "Random" if current_algo == 'random' else "Round-Robin"
         algo_text = get_text('buttons.change_algorithm', lang, algo_name=algo_name_display)
 
-    except (IndexError, ValueError):
+    except (IndexError, ValueError, KeyError):
         await context.bot.send_message(chat_id=update.effective_chat.id, text=get_text('messages.error_policy_not_found', lang))
         return
 
     buttons = [
-        [InlineKeyboardButton(get_text('buttons.edit_lb_policy_name', lang), callback_data=f"lb_policy_edit_field|policy_name"),
-         InlineKeyboardButton(get_text('buttons.edit_lb_port', lang), callback_data=f"lb_policy_edit_field|check_port")],
-        [InlineKeyboardButton(get_text('buttons.edit_lb_ips', lang), callback_data=f"lb_policy_edit_field|ips"),
-         InlineKeyboardButton(get_text('buttons.edit_lb_interval', lang), callback_data=f"lb_policy_edit_field|rotation_interval_range")],
-        [InlineKeyboardButton(get_text('buttons.edit_lb_records', lang), callback_data=f"lb_policy_edit_field|record_names")],
-        [InlineKeyboardButton(get_text('buttons.edit_lb_group', lang), callback_data="policy_change_group_start|lb")],
-        [InlineKeyboardButton(algo_text, callback_data=f"lb_policy_change_algo|{policy_index}")],
-        [InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data=f"lb_policy_view|{policy_index}")]
+        [InlineKeyboardButton(get_text('buttons.edit_lb_policy_name', lang), callback_data=f"lb_policy_edit_field|policy_name|{policy_id}"),
+         InlineKeyboardButton(get_text('buttons.edit_lb_port', lang), callback_data=f"lb_policy_edit_field|check_port|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.edit_lb_ips', lang), callback_data=f"lb_policy_edit_field|ips|{policy_id}"),
+         InlineKeyboardButton(get_text('buttons.edit_lb_interval', lang), callback_data=f"lb_policy_edit_field|rotation_interval_range|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.edit_lb_records', lang), callback_data=f"lb_policy_edit_field|record_names|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.edit_lb_group', lang), callback_data=f"policy_change_group_start|lb|{policy_id}")],
+        [InlineKeyboardButton(algo_text, callback_data=f"lb_policy_change_algo|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data=f"lb_policy_view|{policy_id}")]
     ]
 
     text = get_text('messages.edit_lb_policy_menu', lang)
@@ -11160,7 +11141,15 @@ async def lb_policy_edit_field_callback(update: Update, context: ContextTypes.DE
     await query.answer()
     lang = get_user_lang(context)
 
-    field_to_edit = query.data.split('|')[1]
+    parts = query.data.split('|')
+    if (len(parts) != 3 or parts[2] != context.user_data.get('edit_policy_id')
+            or context.user_data.get('editing_policy_type') != 'lb'
+            or parts[1] not in ('policy_name', 'check_port', 'ips', 'rotation_interval_range', 'record_names')):
+        await query.edit_message_text(get_text('messages.session_expired_error', lang))
+        return
+    field_to_edit = parts[1]
+    context.user_data['edit_field_policy_id'] = parts[2]
+    context.user_data.pop('edit_policy_field', None)
 
     if field_to_edit == 'ips':
         await lb_ip_list_menu(update, context)
@@ -11228,7 +11217,7 @@ async def settings_lb_policies_callback(update: Update, context: ContextTypes.DE
             ip_strings = [item['ip'] for item in normalized_ips]
             safe_ips = escape_html(", ".join(ip_strings))
             policies_text += f"<b>{i+1}. {safe_name}</b>\n<code>{safe_ips}</code>\n\n"
-            buttons.append([InlineKeyboardButton(f"{i+1}. {policy.get('policy_name', 'N/A')}", callback_data=f"lb_policy_view|{i}")])
+            buttons.append([InlineKeyboardButton(f"{i+1}. {policy.get('policy_name', 'N/A')}", callback_data=f"lb_policy_view|{policy['policy_id']}")])
 
     text = get_text('messages.lb_policies_list_menu', lang, policies_text=policies_text)
     buttons.append([InlineKeyboardButton(get_text('buttons.add_lb_policy', lang), callback_data="lb_policy_add_start")])
@@ -11242,17 +11231,11 @@ async def lb_policy_view_callback(update: Update, context: ContextTypes.DEFAULT_
     lang = get_user_lang(context)
 
     try:
-        policy_index = context.user_data.get('edit_policy_index')
-        if policy_index is None and query and '|' in query.data:
-            policy_index = int(query.data.split('|')[1])
-        if policy_index is None:
-            await send_or_edit(update, context, get_text('messages.session_expired_error', lang)); return
-
         config = load_config()
+        policy_index = select_policy(context, query, config, 'lb')
         policy = config['load_balancer_policies'][policy_index]
-        context.user_data['edit_policy_index'] = policy_index
-        context.user_data['editing_policy_type'] = 'lb'
-    except (IndexError, ValueError):
+        policy_id = policy['policy_id']
+    except (IndexError, ValueError, KeyError):
         if query: await query.edit_message_text(get_text('messages.error_policy_not_found', lang)); return
 
     is_enabled = policy.get('enabled', True)
@@ -11304,13 +11287,13 @@ async def lb_policy_view_callback(update: Update, context: ContextTypes.DEFAULT_
     toggle_btn_text = get_text('buttons.disable_policy', lang) if is_enabled else get_text('buttons.enable_policy', lang)
     toggle_maint_btn = get_text('buttons.exit_maintenance', lang) if is_maintenance else get_text('buttons.enter_maintenance', lang)
     buttons = [
-        [InlineKeyboardButton(get_text('buttons.edit_policy', lang), callback_data=f"lb_policy_edit|{policy_index}"),
-         InlineKeyboardButton(toggle_btn_text, callback_data=f"lb_policy_toggle|{policy_index}")],
-        [InlineKeyboardButton(get_text('buttons.force_rotate', lang, default="🔄 Force Rotate Now"), callback_data=f"lb_force_rotate|{policy_index}")],
-        [InlineKeyboardButton(toggle_maint_btn, callback_data=f"toggle_maintenance|lb|{policy_index}")],
-        [InlineKeyboardButton(get_text('buttons.clone_policy', lang), callback_data=f"clone_policy_start|lb|{policy_index}")],
-        [InlineKeyboardButton(get_text('buttons.delete_policy', lang), callback_data=f"lb_policy_delete|{policy_index}")],
-        [InlineKeyboardButton(get_text('buttons.manual_check', lang), callback_data=f"manual_check|lb|{policy_index}")],
+        [InlineKeyboardButton(get_text('buttons.edit_policy', lang), callback_data=f"lb_policy_edit|{policy_id}"),
+         InlineKeyboardButton(toggle_btn_text, callback_data=f"lb_policy_toggle|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.force_rotate', lang, default="🔄 Force Rotate Now"), callback_data=f"lb_force_rotate|{policy_id}")],
+        [InlineKeyboardButton(toggle_maint_btn, callback_data=f"toggle_maintenance|lb|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.clone_policy', lang), callback_data=f"clone_policy_start|lb|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.delete_policy', lang), callback_data=f"lb_policy_delete|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.manual_check', lang), callback_data=f"manual_check|lb|{policy_id}")],
         [InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data="settings_lb_policies")]
     ]
 
@@ -11323,11 +11306,12 @@ async def lb_policy_toggle_callback(update: Update, context: ContextTypes.DEFAUL
     lang = get_user_lang(context)
 
     try:
-        policy_index = int(query.data.split('|')[1])
         config = load_config()
+        policy_index = policy_position(config, 'lb', query.data.split('|')[1])
 
         is_enabled = config['load_balancer_policies'][policy_index].get('enabled', True)
         config['load_balancer_policies'][policy_index]['enabled'] = not is_enabled
+        reset_policy_health_status(context, config['load_balancer_policies'][policy_index]['policy_id'])
         save_config(config)
 
         policy_name = config['load_balancer_policies'][policy_index].get('policy_name', 'N/A')
@@ -11349,16 +11333,16 @@ async def lb_policy_delete_callback(update: Update, context: ContextTypes.DEFAUL
     await query.answer()
     lang = get_user_lang(context)
     try:
-        policy_index = int(query.data.split('|')[1])
         config = load_config()
+        policy_index = policy_position(config, 'lb', query.data.split('|')[1])
         policy_name = config['load_balancer_policies'][policy_index]['policy_name']
     except (IndexError, ValueError):
         await query.edit_message_text(get_text('messages.error_policy_not_found', lang)); return
 
     buttons = [
-        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f"lb_policy_delete_confirm|{policy_index}")],
+        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f"lb_policy_delete_confirm|{config['load_balancer_policies'][policy_index]['policy_id']}")],
 
-        [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f"lb_policy_view|{policy_index}")]
+        [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f"lb_policy_view|{config['load_balancer_policies'][policy_index]['policy_id']}")]
     ]
 
     try:
@@ -11372,9 +11356,10 @@ async def lb_policy_delete_confirm_callback(update: Update, context: ContextType
     await query.answer()
     lang = get_user_lang(context)
     try:
-        policy_index = int(query.data.split('|')[1])
         config = load_config()
+        policy_index = policy_position(config, 'lb', query.data.split('|')[1])
         policy = config['load_balancer_policies'].pop(policy_index)
+        reset_policy_health_status(context, policy['policy_id'])
         save_config(config)
     except (IndexError, ValueError):
         await query.edit_message_text(get_text('messages.error_policy_not_found', lang)); return
@@ -11651,18 +11636,11 @@ async def failover_policy_view_callback(update: Update, context: ContextTypes.DE
     lang = get_user_lang(context)
 
     try:
-        policy_index = context.user_data.get('edit_policy_index')
-        if policy_index is None and query and '|' in query.data:
-            policy_index = int(query.data.split('|')[1])
-
-        if policy_index is None:
-            await send_or_edit(update, context, get_text('messages.session_expired_error', lang)); return
-
         config = load_config()
+        policy_index = select_policy(context, query, config, 'failover')
         policy = config['failover_policies'][policy_index]
-        context.user_data['edit_policy_index'] = policy_index
-        context.user_data['editing_policy_type'] = 'failover'
-    except (IndexError, ValueError):
+        policy_id = policy['policy_id']
+    except (IndexError, ValueError, KeyError):
         await send_or_edit(update, context, get_text('messages.error_policy_not_found', lang)); return
 
     is_enabled = policy.get('enabled', True)
@@ -11689,23 +11667,29 @@ async def failover_policy_view_callback(update: Update, context: ContextTypes.DE
         f"<b>{get_text('policy_fields.auto_failback', lang)}:</b> {failback_status_text}",
         f"<b>{get_text('policy_fields.maintenance_mode', lang)}:</b> {maintenance_status_text}"
     ]
+    pending = primary_pending(policy)
+    if pending:
+        details_parts.append(get_text('messages.primary_pending', lang, ip=escape_html(policy['primary_ip'])))
     details_text = "\n".join(details_parts)
 
     toggle_btn = get_text('buttons.disable_policy', lang) if is_enabled else get_text('buttons.enable_policy', lang)
     toggle_fb_btn = get_text('buttons.disable_failback', lang) if is_failback_enabled else get_text('buttons.enable_failback', lang)
     toggle_maint_btn = get_text('buttons.exit_maintenance', lang) if is_maintenance else get_text('buttons.enter_maintenance', lang)
     buttons = [
-        [InlineKeyboardButton(get_text('buttons.edit_policy', lang), callback_data=f"failover_policy_edit|{policy_index}"),
-         InlineKeyboardButton(toggle_btn, callback_data=f"failover_policy_toggle|{policy_index}")],
-        [InlineKeyboardButton(toggle_fb_btn, callback_data=f"failover_policy_toggle_failback|{policy_index}")],
-        [InlineKeyboardButton(toggle_maint_btn, callback_data=f"toggle_maintenance|failover|{policy_index}")],
-        [InlineKeyboardButton(get_text('buttons.manual_check', lang), callback_data=f"manual_check|failover|{policy_index}")],
-        [InlineKeyboardButton(get_text('buttons.clone_policy', lang), callback_data=f"clone_policy_start|failover|{policy_index}")],
-        [InlineKeyboardButton(get_text('buttons.delete_policy', lang), callback_data=f"failover_policy_delete|{policy_index}")],
+        [InlineKeyboardButton(get_text('buttons.edit_policy', lang), callback_data=f"failover_policy_edit|{policy_id}"),
+         InlineKeyboardButton(toggle_btn, callback_data=f"failover_policy_toggle|{policy_id}")],
+        [InlineKeyboardButton(toggle_fb_btn, callback_data=f"failover_policy_toggle_failback|{policy_id}")],
+        [InlineKeyboardButton(toggle_maint_btn, callback_data=f"toggle_maintenance|failover|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.manual_check', lang), callback_data=f"manual_check|failover|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.clone_policy', lang), callback_data=f"clone_policy_start|failover|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.delete_policy', lang), callback_data=f"failover_policy_delete|{policy_id}")],
         [InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data="settings_failover_policies")]
     ]
 
-    await send_or_edit(update, context, details_text, InlineKeyboardMarkup(buttons))
+    if pending and is_enabled and not is_maintenance:
+        buttons.insert(0, [InlineKeyboardButton(get_text('buttons.apply_primary_now', lang),
+                      callback_data=f"apply_primary|{policy['policy_id']}|{pending['revision']}")])
+    await send_or_edit(update, context, details_text, InlineKeyboardMarkup(buttons), force_new_message=force_new_message)
 
 async def failover_policy_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, force_new_message: bool = False):
     query = update.callback_query
@@ -11713,29 +11697,24 @@ async def failover_policy_edit_callback(update: Update, context: ContextTypes.DE
     lang = get_user_lang(context)
 
     try:
-        policy_index = context.user_data.get('edit_policy_index')
-        if policy_index is None and query and '|' in query.data:
-            policy_index = int(query.data.split('|')[1])
-
-        if policy_index is None:
-            await context.bot.send_message(chat_id=update.effective_chat.id, text=get_text('messages.session_expired_error', lang)); return
-
-        context.user_data['edit_policy_index'] = policy_index
-        context.user_data['editing_policy_type'] = 'failover'
-    except (IndexError, ValueError):
+        config = load_config()
+        policy_index = select_policy(context, query, config, 'failover')
+        policy = config['failover_policies'][policy_index]
+        policy_id = policy['policy_id']
+    except (IndexError, ValueError, KeyError):
         await context.bot.send_message(chat_id=update.effective_chat.id, text=get_text('messages.error_policy_not_found', lang)); return
 
     buttons = [
-        [InlineKeyboardButton(get_text('buttons.edit_policy_name', lang), callback_data=f"failover_policy_edit_field|policy_name"),
-         InlineKeyboardButton(get_text('buttons.edit_policy_port', lang), callback_data=f"failover_policy_edit_field|check_port")],
-        [InlineKeyboardButton(get_text('buttons.edit_policy_primary_ip', lang), callback_data=f"failover_policy_edit_field|primary_ip"),
-         InlineKeyboardButton(get_text('buttons.edit_policy_backup_ip', lang), callback_data=f"failover_policy_edit_field|backup_ips")],
-        [InlineKeyboardButton(get_text('buttons.edit_failover_minutes', lang), callback_data=f"failover_policy_edit_field|failover_minutes"),
-         InlineKeyboardButton(get_text('buttons.edit_failback_minutes', lang), callback_data=f"failover_policy_edit_field|failback_minutes")],
-        [InlineKeyboardButton(get_text('buttons.edit_policy_records', lang), callback_data=f"failover_policy_edit_field|record_names")],
-        [InlineKeyboardButton(get_text('buttons.edit_primary_group', lang), callback_data="policy_change_group_start|primary")],
-        [InlineKeyboardButton(get_text('buttons.edit_backup_group', lang), callback_data="policy_change_group_start|backup")],
-        [InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data=f"failover_policy_view|{policy_index}")]
+        [InlineKeyboardButton(get_text('buttons.edit_policy_name', lang), callback_data=f"failover_policy_edit_field|policy_name|{policy_id}"),
+         InlineKeyboardButton(get_text('buttons.edit_policy_port', lang), callback_data=f"failover_policy_edit_field|check_port|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.edit_policy_primary_ip', lang), callback_data=f"failover_policy_edit_field|primary_ip|{policy_id}"),
+         InlineKeyboardButton(get_text('buttons.edit_policy_backup_ip', lang), callback_data=f"failover_policy_edit_field|backup_ips|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.edit_failover_minutes', lang), callback_data=f"failover_policy_edit_field|failover_minutes|{policy_id}"),
+         InlineKeyboardButton(get_text('buttons.edit_failback_minutes', lang), callback_data=f"failover_policy_edit_field|failback_minutes|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.edit_policy_records', lang), callback_data=f"failover_policy_edit_field|record_names|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.edit_primary_group', lang), callback_data=f"policy_change_group_start|primary|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.edit_backup_group', lang), callback_data=f"policy_change_group_start|backup|{policy_id}")],
+        [InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data=f"failover_policy_view|{policy_id}")]
     ]
 
     text = get_text('messages.edit_policy_menu', lang)
@@ -11831,7 +11810,16 @@ async def failover_policy_edit_field_callback(update: Update, context: ContextTy
     await query.answer()
     lang = get_user_lang(context)
 
-    field_to_edit = query.data.split('|')[1]
+    parts = query.data.split('|')
+    if (len(parts) != 3 or parts[2] != context.user_data.get('edit_policy_id')
+            or context.user_data.get('editing_policy_type') != 'failover'
+            or parts[1] not in ('policy_name', 'check_port', 'primary_ip', 'backup_ips',
+                                'failover_minutes', 'failback_minutes', 'record_names')):
+        await query.edit_message_text(get_text('messages.session_expired_error', lang))
+        return
+    field_to_edit = parts[1]
+    context.user_data['edit_field_policy_id'] = parts[2]
+    context.user_data.pop('edit_policy_field', None)
 
     if field_to_edit == 'record_names':
         context.user_data['is_editing_policy_records'] = True
@@ -11854,16 +11842,16 @@ async def failover_policy_delete_callback(update: Update, context: ContextTypes.
     await query.answer()
     lang = get_user_lang(context)
     try:
-        policy_index = int(query.data.split('|')[1])
         config = load_config()
+        policy_index = policy_position(config, 'failover', query.data.split('|')[1])
         policy_name = config['failover_policies'][policy_index]['policy_name']
     except (IndexError, ValueError):
         await query.edit_message_text(get_text('messages.error_policy_not_found', lang)); return
 
     buttons = [
-        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f"failover_policy_delete_confirm|{policy_index}")],
+        [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f"failover_policy_delete_confirm|{config['failover_policies'][policy_index]['policy_id']}")],
 
-        [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f"failover_policy_view|{policy_index}")]
+        [InlineKeyboardButton(get_text('buttons.cancel_action', lang), callback_data=f"failover_policy_view|{config['failover_policies'][policy_index]['policy_id']}")]
     ]
 
     try:
@@ -11878,9 +11866,10 @@ async def failover_policy_delete_confirm_callback(update: Update, context: Conte
     await query.answer()
     lang = get_user_lang(context)
     try:
-        policy_index = int(query.data.split('|')[1])
         config = load_config()
+        policy_index = policy_position(config, 'failover', query.data.split('|')[1])
         policy = config['failover_policies'].pop(policy_index)
+        reset_policy_health_status(context, policy['policy_id'])
         save_config(config)
     except (IndexError, ValueError):
         await query.edit_message_text(get_text('messages.error_policy_not_found', lang)); return
@@ -11999,6 +11988,8 @@ async def wizard_set_monitoring_callback(update: Update, context: ContextTypes.D
             monitoring_type = 'lb'
         save_config(config)
 
+        context.user_data['edit_policy_id'] = policy_data['policy_id']
+        context.user_data['is_wizard_manual_setup'] = True
         context.user_data['edit_policy_index'] = policy_index
         context.user_data['editing_policy_type'] = policy_type
         context.user_data['monitoring_type'] = monitoring_type
@@ -12393,39 +12384,26 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not policy.get('enabled', True):
             return get_text('messages.status_policy_disabled', lang, policy_name=escape_html(policy_name))
 
-        if policy_type == 'failover':
-            primary_ip_or_host = policy.get('primary_ip')
-            backup_ips = policy.get('backup_ips', [])
-            policy_status = s_data.get(policy_name, {})
-
-            primary_ips_resolved = await resolve_dns_to_ips(primary_ip_or_host)
-            primary_ip_to_check = primary_ips_resolved[0] if primary_ips_resolved else None
-            is_primary_online = health_results.get(primary_ip_to_check, False)
-
-            if policy_status.get('downtime_start') and not is_primary_online:
-                return get_text('messages.status_failover_grace_period', lang, policy_name=escape_html(policy_name), ip=primary_ip_or_host)
-            elif not is_primary_online:
-                healthy_backup = next((ip for ip in backup_ips if health_results.get(ip, True)), None)
-                return get_text('messages.status_failover_active', lang, policy_name=escape_html(policy_name), ip=healthy_backup) if healthy_backup else get_text('messages.status_failover_all_down', lang, policy_name=escape_html(policy_name))
-            else:
-                return get_text('messages.status_failover_ok', lang, policy_name=escape_html(policy_name), ip=primary_ip_or_host)
-
+        state = s_data.get(policy['policy_id'], {})
+        active = state.get('active_ip')
+        name = escape_html(policy_name)
+        if not active or health_results.get(active) is None:
+            return get_text('messages.status_unknown', lang, policy_name=name)
+        if policy_type == 'lb':
+            key = 'status_lb_ok' if health_results[active] else 'status_active_down'
+            return get_text('messages.' + key, lang, policy_name=name, ip=active)
+        primary = normalized_address(policy.get('primary_ip'))
+        if active == primary and state.get('downtime_start'):
+            key = 'status_failover_grace_period'
+        elif not health_results[active]:
+            key = 'status_active_down'
+        elif active == primary:
+            key = 'status_failover_ok'
+        elif active in [normalized_address(ip) for ip in policy.get('backup_ips', [])]:
+            key = 'status_failover_active'
         else:
-            pool_ips = []
-            for item in policy.get('ips', []):
-                if item.get('type') == 'hostname':
-                    resolved = await resolve_dns_to_ips(item.get('value'))
-                    pool_ips.extend(resolved)
-                elif item.get('type') == 'ip':
-                    pool_ips.append(item.get('value'))
-
-            healthy_ips = [ip for ip in pool_ips if health_results.get(ip, True)]
-
-            if not healthy_ips:
-                return get_text('messages.status_lb_all_down', lang, policy_name=escape_html(policy_name))
-            else:
-                active_ip = s_data.get(policy_name, {}).get('active_ip', 'Unknown')
-                return get_text('messages.status_lb_ok', lang, policy_name=escape_html(policy_name), ip=active_ip)
+            key = 'status_dns_active'
+        return get_text('messages.' + key, lang, policy_name=name, ip=escape_html(active))
 
     status_lines_tasks = [get_policy_status_line(ptype, p, last_health_results, status_data, lb_active_ips_map) for ptype, p in all_policies]
     status_lines = await asyncio.gather(*status_lines_tasks)
@@ -12450,7 +12428,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         icon = "🛡️" if policy_type == 'failover' else "🚦"
         button_text = f"{icon} {i + 1}. {short_name}"
 
-        row.append(InlineKeyboardButton(button_text, callback_data=f"status_select_policy|{i}"))
+        row.append(InlineKeyboardButton(button_text, callback_data=f"status_select_policy|{policy['policy_id']}"))
 
         if len(row) == 2:
             buttons.append(row)
@@ -12473,22 +12451,12 @@ async def status_select_policy_callback(update: Update, context: ContextTypes.DE
     lang = get_user_lang(context)
 
     try:
-        policy_global_index = int(query.data.split('|')[1])
-
         config = load_config()
-        failover_policies = config.get("failover_policies", [])
-        lb_policies = config.get("load_balancer_policies", [])
-
-        policy_type = 'failover'
-        policy_index_in_type = policy_global_index
-
-        if policy_global_index >= len(failover_policies):
-            policy_type = 'lb'
-            policy_index_in_type = policy_global_index - len(failover_policies)
-            policy = lb_policies[policy_index_in_type]
-        else:
-            policy = failover_policies[policy_index_in_type]
-
+        policy_index_in_type = query.data.split('|')[1]
+        policy = find_policy(config, policy_index_in_type)
+        if not policy:
+            raise KeyError(policy_index_in_type)
+        policy_type = 'failover' if policy in config.get('failover_policies', []) else 'lb'
         policy_name = policy.get("policy_name", "N/A")
 
         text = get_text('messages.status_action_menu_header', lang, policy_name=escape_html(policy_name))
@@ -12514,16 +12482,15 @@ async def show_policy_log_callback(update: Update, context: ContextTypes.DEFAULT
 
     try:
         _, policy_type, policy_index_str = query.data.split('|')
-        policy_index = int(policy_index_str)
-
         config = load_config()
+        policy_index = policy_position(config, policy_type, policy_index_str)
         policy_list_key = "load_balancer_policies" if policy_type == 'lb' else "failover_policies"
         policy = config[policy_list_key][policy_index]
         policy_name = policy.get("policy_name", "N/A")
 
         all_logs = load_monitoring_log()
 
-        policy_logs = [e for e in all_logs if e.get('policy_name') == policy_name and e.get('event_type') in ['FAILOVER', 'FAILBACK', 'LB_ROTATION']]
+        policy_logs = [e for e in all_logs if e.get('policy_id', policy_index_str) == policy_index_str and (e.get('policy_id') or e.get('policy_name') == policy_name) and e.get('event_type') in ['FAILOVER', 'FAILBACK', 'LB_ROTATION', 'PRIMARY_IP_CHANGE']]
 
         message_parts = [get_text('messages.policy_log_header', lang, policy_name=escape_html(policy_name))]
 
@@ -12537,7 +12504,9 @@ async def show_policy_log_callback(update: Update, context: ContextTypes.DEFAULT
                 event_type = event['event_type']
                 line = ""
 
-                if event_type == 'FAILOVER':
+                if event_type == 'PRIMARY_IP_CHANGE':
+                    line = get_text('messages.log_event_primary', lang, from_ip=event.get('from_ip', '?'), to_ip=event.get('to_ip', '?'))
+                elif event_type == 'FAILOVER':
                     line = get_text('messages.log_event_failover', lang, from_ip=event.get('from_ip', '?'), to_ip=event.get('to_ip', '?'))
                 elif event_type == 'FAILBACK':
                     line = get_text('messages.log_event_failback', lang, to_ip=event.get('to_ip', '?'))
@@ -12547,9 +12516,7 @@ async def show_policy_log_callback(update: Update, context: ContextTypes.DEFAULT
                 if line:
                     message_parts.append(f"`[{ts}]` {line}")
 
-        failover_count = len(config.get("failover_policies", []))
-        global_index = policy_index if policy_type == 'failover' else failover_count + policy_index
-        back_callback = f"status_select_policy|{global_index}"
+        back_callback = f"status_select_policy|{policy_index_str}"
 
         buttons = [[InlineKeyboardButton(get_text('buttons.back_to_list', lang), callback_data=back_callback)]]
 
@@ -12565,96 +12532,17 @@ async def status_refresh_callback(update: Update, context: ContextTypes.DEFAULT_
     await status_command(update, context)
 
 async def clear_monitoring_state_on_startup(application: Application):
-    """
-    Resets transient health status fields on startup but preserves the
-    last known active_ip_index to maintain the failover state.
-    """
-    logger.info("Resetting transient monitoring state on startup...")
-    if 'health_status' in application.bot_data:
-        for policy_name, status in application.bot_data['health_status'].items():
-            status['downtime_start'] = None
-            status['uptime_start'] = None
-            status['critical_alert_sent'] = False
-        logger.info("Transient monitoring state has been reset.")
-    else:
-        logger.info("No monitoring state found to reset.")
+    application.bot_data.pop('last_health_results', None)
+    application.bot_data.pop('last_health_check_time', None)
+    for status in application.bot_data.get('health_status', {}).values():
+        status.pop('active_ip', None)
+        status.pop('uptime_start', None)
+        status.pop('downtime_start', None)
+        status.pop('critical_alert_sent', None)
 
-def mark_pending_primary_change_requires_failback(policy_name: str, expected_ip: str) -> bool:
-    """Persists that a manually selected primary was confirmed DOWN."""
-    latest_config = load_config()
-    if not latest_config:
-        return False
-
-    for latest_policy in latest_config.get('failover_policies', []):
-        if latest_policy.get('policy_name') != policy_name:
-            continue
-        pending = latest_policy.get('pending_primary_change') or {}
-        if latest_policy.get('primary_ip') != expected_ip or pending.get('to_ip') != expected_ip:
-            return False
-        if not pending.get('requires_failback', False):
-            pending['requires_failback'] = True
-            pending['primary_down_observed_at'] = datetime.now().isoformat()
-            latest_policy['pending_primary_change'] = pending
-            save_config(latest_config)
-        return True
-
-    return False
-
-async def sync_dns_with_config(context: ContextTypes.DEFAULT_TYPE):
-    """
-    On startup, syncs DNS records for failover policies to their primary IP.
-    This provides a predictable starting state. It runs silently within a try-except block
-    to prevent any startup failures.
-    """
-    logger.info("--- [JOB] Starting Startup DNS Sync with Config ---")
-
-    try:
-        config = load_config()
-        if config is None:
-            logger.error("Sync failed: Could not load config file."); return
-
-        for policy in config.get("failover_policies", []):
-            if not policy.get('enabled', True):
-                continue
-
-            policy_name = policy.get('policy_name', 'Unnamed Policy')
-            if policy.get('pending_primary_change'):
-                logger.info(
-                    f"Skipping startup sync for '{policy_name}' because a primary IP "
-                    "change is pending health validation."
-                )
-                continue
-            primary_ip = policy.get('primary_ip')
-
-            target_ip = primary_ip
-
-            provider = get_policy_provider(policy)
-            account_nickname = policy.get('account_nickname')
-            token = get_account_token(provider, account_nickname)
-            zone_name = policy.get('zone_name')
-            record_names = policy.get('record_names', [])
-
-            if not all([target_ip, token, zone_name, record_names]):
-                logger.warning(f"Skipping sync for policy '{policy_name}' due to incomplete configuration.")
-                continue
-
-            zone_identifier = zone_name
-            if provider == 'cloudflare':
-                zones = await get_all_zones(token)
-                zone_identifier = next((z['id'] for z in zones if z['name'] == zone_name), None)
-                if not zone_identifier:
-                    logger.warning(f"Skipping sync for policy '{policy_name}': Could not find zone ID."); continue
-
-            all_dns_records = await get_provider_dns_records(provider, token, zone_identifier)
-            for record in all_dns_records:
-                short_name = get_short_name(record['name'], zone_name)
-                if short_name in record_names and record.get('content') != target_ip:
-                    logger.info(f"Sync: Record '{record['name']}' (IP: {record.get('content')}) does not match primary IP '{target_ip}'. Updating...")
-                    await update_provider_record(provider, token, zone_identifier, record, target_ip)
-
-        logger.info("--- [JOB] Startup DNS Sync Finished ---")
-    except Exception as e:
-        logger.error(f"!!! An unexpected error occurred during sync_dns_with_config job !!!", exc_info=True)
+async def sync_dns_with_config(context):
+    """Use the same health-validated path for an explicit synchronization."""
+    await health_check_job(context)
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update): return
@@ -12754,7 +12642,12 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not token or not zone_id:
         await update.message.reply_text(get_text('messages.no_zone_selected_for_restore', lang)); return
     await update.message.reply_text(get_text('messages.restore_in_progress', lang))
-    existing_records = await get_provider_dns_records(get_current_provider(context), token, zone_id)
+    provider = get_current_provider(context)
+    existing_records = await (arvan_get_dns_records(token, zone_id) if provider == 'arvan'
+                              else get_dns_records(token, zone_id))
+    if existing_records is None:
+        await update.message.reply_text(get_text('messages.dns_unavailable', lang))
+        return
     existing_map = {(r["type"], r["name"]): r for r in existing_records}
     restored, skipped, failed = 0, 0, 0
     for r in backup_records:
@@ -12784,8 +12677,9 @@ async def post_startup_tasks(application: Application):
         if not job_queue.get_jobs_by_name('hcloud_action_tracking_job'):
             job_queue.run_repeating(hcloud_action_tracking_job, interval=15, first=20, name='hcloud_action_tracking_job')
 
-    if not job_queue.get_jobs_by_name("startup_sync_job"):
-        job_queue.run_once(sync_dns_with_config, 5, name="startup_sync_job")
+    if HETZNER_CLOUD_ACCOUNTS and not job_queue.get_jobs_by_name('hcloud_traffic_alerts'):
+        job_queue.run_repeating(hcloud_traffic_job, interval=get_health_check_interval_seconds(load_config() or {}),
+                                first=25, name='hcloud_traffic_alerts')
 
     if not job_queue.get_jobs_by_name("update_nodes_job"):
         job_queue.run_repeating(
@@ -12818,7 +12712,7 @@ async def debug_show_logs_command(update: Update, context: ContextTypes.DEFAULT_
     if not is_admin(update): return
 
     lang = get_user_lang(context)
-    monitoring_log = context.bot_data.get('monitoring_log', [])
+    monitoring_log = load_monitoring_log()
 
     if not monitoring_log:
         await send_or_edit(update, context, get_text('messages.debug_log_empty', lang))
@@ -12903,6 +12797,13 @@ def main():
         })
     application.create_dummy_update = create_dummy_update_func
 
+    async def require_admin_callback(update, context):
+        if not is_admin(update):
+            from telegram.ext import ApplicationHandlerStop
+            await update.callback_query.answer(get_text('messages.not_a_super_admin', get_user_lang(context)), show_alert=True)
+            raise ApplicationHandlerStop
+
+    application.add_handler(CallbackQueryHandler(require_admin_callback), group=-1)
     application.add_handler(CommandHandler("clearcommands", clear_commands_command))
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("wizard", wizard_start_command))
@@ -12917,93 +12818,93 @@ def main():
     application.add_handler(CommandHandler("hetzner", hcloud_menu_callback))
     application.add_handler(CommandHandler("debuglogs", debug_show_logs_command))
 
-    application.add_handler(CallbackQueryHandler(lb_policy_change_algo_callback, pattern="^lb_policy_change_algo\|"))
-    application.add_handler(CallbackQueryHandler(select_account_callback, pattern="^select_account\|"))
+    application.add_handler(CallbackQueryHandler(lb_policy_change_algo_callback, pattern=r"^lb_policy_change_algo\|"))
+    application.add_handler(CallbackQueryHandler(select_account_callback, pattern=r"^select_account\|"))
     application.add_handler(CallbackQueryHandler(back_to_accounts_callback, pattern="^back_to_accounts$"))
-    application.add_handler(CallbackQueryHandler(zones_page_callback, pattern="^zones_page\|"))
-    application.add_handler(CallbackQueryHandler(select_zone_callback, pattern="^select_zone\|"))
+    application.add_handler(CallbackQueryHandler(zones_page_callback, pattern=r"^zones_page\|"))
+    application.add_handler(CallbackQueryHandler(select_zone_callback, pattern=r"^select_zone\|"))
     application.add_handler(CallbackQueryHandler(back_to_zones_callback, pattern="^back_to_zones$"))
-    application.add_handler(CallbackQueryHandler(list_page_callback, pattern="^list_page\|"))
+    application.add_handler(CallbackQueryHandler(list_page_callback, pattern=r"^list_page\|"))
     application.add_handler(CallbackQueryHandler(refresh_list_callback, pattern="^refresh_list$"))
     application.add_handler(CallbackQueryHandler(back_to_records_list_callback, pattern="^back_to_records_list$"))
-    application.add_handler(CallbackQueryHandler(select_callback, pattern="^select\|"))
-    application.add_handler(CallbackQueryHandler(change_record_type_callback, pattern="^change_type\|"))
-    application.add_handler(CallbackQueryHandler(move_record_start_callback, pattern="^move_record_start\|"))
-    application.add_handler(CallbackQueryHandler(move_select_dest_account_callback, pattern="^move_select_dest_account\|"))
-    application.add_handler(CallbackQueryHandler(move_select_dest_zone_callback, pattern="^move_select_dest_zone\|"))
-    application.add_handler(CallbackQueryHandler(move_delete_source_callback, pattern="^move_delete_source\|"))
+    application.add_handler(CallbackQueryHandler(select_callback, pattern=r"^select\|"))
+    application.add_handler(CallbackQueryHandler(change_record_type_callback, pattern=r"^change_type\|"))
+    application.add_handler(CallbackQueryHandler(move_record_start_callback, pattern=r"^move_record_start\|"))
+    application.add_handler(CallbackQueryHandler(move_select_dest_account_callback, pattern=r"^move_select_dest_account\|"))
+    application.add_handler(CallbackQueryHandler(move_select_dest_zone_callback, pattern=r"^move_select_dest_zone\|"))
+    application.add_handler(CallbackQueryHandler(move_delete_source_callback, pattern=r"^move_delete_source\|"))
     application.add_handler(CallbackQueryHandler(move_copy_complete_callback, pattern="^move_copy_complete$"))
-    application.add_handler(CallbackQueryHandler(edit_callback, pattern="^edit\|"))
+    application.add_handler(CallbackQueryHandler(edit_callback, pattern=r"^edit\|"))
     application.add_handler(CallbackQueryHandler(confirm_change_callback, pattern="^confirm_change$"))
-    application.add_handler(CallbackQueryHandler(toggle_proxy_callback, pattern="^toggle_proxy\|"))
-    application.add_handler(CallbackQueryHandler(toggle_proxy_confirm_callback, pattern="^toggle_proxy_confirm\|"))
-    application.add_handler(CallbackQueryHandler(delete_callback, pattern="^delete\|"))
-    application.add_handler(CallbackQueryHandler(delete_confirm_callback, pattern="^delete_confirm\|"))
+    application.add_handler(CallbackQueryHandler(toggle_proxy_callback, pattern=r"^toggle_proxy\|"))
+    application.add_handler(CallbackQueryHandler(toggle_proxy_confirm_callback, pattern=r"^toggle_proxy_confirm\|"))
+    application.add_handler(CallbackQueryHandler(delete_callback, pattern=r"^delete\|"))
+    application.add_handler(CallbackQueryHandler(delete_confirm_callback, pattern=r"^delete_confirm\|"))
     application.add_handler(CallbackQueryHandler(add_callback, pattern="^add$"))
-    application.add_handler(CallbackQueryHandler(add_type_callback, pattern="^add_type\|"))
-    application.add_handler(CallbackQueryHandler(add_proxied_callback, pattern="^add_proxied\|"))
+    application.add_handler(CallbackQueryHandler(add_type_callback, pattern=r"^add_type\|"))
+    application.add_handler(CallbackQueryHandler(add_proxied_callback, pattern=r"^add_proxied\|"))
     application.add_handler(CallbackQueryHandler(add_retry_name_callback, pattern="^add_retry_name$"))
     application.add_handler(CallbackQueryHandler(search_menu_callback, pattern="^search_menu$"))
     application.add_handler(CallbackQueryHandler(search_by_name_callback, pattern="^search_by_name$"))
     application.add_handler(CallbackQueryHandler(search_by_ip_callback, pattern="^search_by_ip$"))
-    application.add_handler(CallbackQueryHandler(select_callback, pattern="^select\|"))
-    application.add_handler(CallbackQueryHandler(change_record_type_select_callback, pattern="^change_type_select\|"))
+    application.add_handler(CallbackQueryHandler(select_callback, pattern=r"^select\|"))
+    application.add_handler(CallbackQueryHandler(change_record_type_select_callback, pattern=r"^change_type_select\|"))
     application.add_handler(CallbackQueryHandler(clear_logs_confirm_callback, pattern="^clear_logs_confirm$"))
     application.add_handler(CallbackQueryHandler(clear_logs_execute_callback, pattern="^clear_logs_execute$"))
     application.add_handler(CallbackQueryHandler(log_retention_menu_callback, pattern="^log_retention_menu$"))
-    application.add_handler(CallbackQueryHandler(set_log_retention_callback, pattern="^set_log_retention\|"))
-    application.add_handler(CallbackQueryHandler(set_alias_start_callback, pattern="^set_alias_start\|"))
-    application.add_handler(CallbackQueryHandler(set_record_alias_start_callback, pattern="^set_record_alias_start\|"))
+    application.add_handler(CallbackQueryHandler(set_log_retention_callback, pattern=r"^set_log_retention\|"))
+    application.add_handler(CallbackQueryHandler(set_alias_start_callback, pattern=r"^set_alias_start\|"))
+    application.add_handler(CallbackQueryHandler(set_record_alias_start_callback, pattern=r"^set_record_alias_start\|"))
     application.add_handler(CommandHandler("status", status_command))
     application.add_handler(CallbackQueryHandler(status_refresh_callback, pattern="^status_refresh$"))
-    application.add_handler(CallbackQueryHandler(status_select_policy_callback, pattern="^status_select_policy\|"))
-    application.add_handler(CallbackQueryHandler(manual_health_check_callback, pattern="^manual_check\|"))
-    application.add_handler(CallbackQueryHandler(show_policy_log_callback, pattern="^show_policy_log\|"))
-    application.add_handler(CallbackQueryHandler(clone_policy_start_callback, pattern="^clone_policy_start\|"))
+    application.add_handler(CallbackQueryHandler(status_select_policy_callback, pattern=r"^status_select_policy\|"))
+    application.add_handler(CallbackQueryHandler(manual_health_check_callback, pattern=r"^manual_check\|"))
+    application.add_handler(CallbackQueryHandler(show_policy_log_callback, pattern=r"^show_policy_log\|"))
+    application.add_handler(CallbackQueryHandler(clone_policy_start_callback, pattern=r"^clone_policy_start\|"))
 
     application.add_handler(CallbackQueryHandler(monitors_menu_callback, pattern="^monitors_menu$"))
     application.add_handler(CallbackQueryHandler(cidr_status_callback, pattern=r"^cidr_status\|"))
     application.add_handler(CallbackQueryHandler(cidr_settings_callback, pattern=r'^cidr_settings$'))
     application.add_handler(CallbackQueryHandler(cidr_setting_callback, pattern=r'^cidr_setting\|'))
     application.add_handler(CallbackQueryHandler(monitor_add_start_callback, pattern="^monitor_add_start$"))
-    application.add_handler(CallbackQueryHandler(monitor_delete_confirm_callback, pattern="^monitor_delete_confirm\|"))
-    application.add_handler(CallbackQueryHandler(monitor_delete_execute_callback, pattern="^monitor_delete_execute\|"))
-    application.add_handler(CallbackQueryHandler(monitor_edit_menu_callback, pattern="^monitor_edit\|"))
-    application.add_handler(CallbackQueryHandler(monitor_edit_field_callback, pattern="^monitor_edit_field\|"))
+    application.add_handler(CallbackQueryHandler(monitor_delete_confirm_callback, pattern=r"^monitor_delete_confirm\|"))
+    application.add_handler(CallbackQueryHandler(monitor_delete_execute_callback, pattern=r"^monitor_delete_execute\|"))
+    application.add_handler(CallbackQueryHandler(monitor_edit_menu_callback, pattern=r"^monitor_edit\|"))
+    application.add_handler(CallbackQueryHandler(monitor_edit_field_callback, pattern=r"^monitor_edit_field\|"))
     application.add_handler(CallbackQueryHandler(monitor_toggle_enabled_callback, pattern="^monitor_toggle\\|"))
     application.add_handler(CallbackQueryHandler(groups_menu_callback, pattern="^groups_menu$"))
     application.add_handler(CallbackQueryHandler(group_add_start_callback, pattern="^group_add_start$"))
-    application.add_handler(CallbackQueryHandler(group_delete_confirm_callback, pattern="^group_delete_confirm\|"))
-    application.add_handler(CallbackQueryHandler(group_delete_execute_callback, pattern="^group_delete_execute\|"))
-    application.add_handler(CallbackQueryHandler(group_edit_start_callback, pattern="^group_edit_start\|"))
-    application.add_handler(CallbackQueryHandler(monitor_select_group_callback, pattern="^monitor_select_group\|"))
-    application.add_handler(CallbackQueryHandler(monitor_change_group_start_callback, pattern="^monitor_change_group_start\|"))
-    application.add_handler(CallbackQueryHandler(monitor_change_group_execute_callback, pattern="^monitor_change_group_execute\|"))
-    application.add_handler(CallbackQueryHandler(policy_change_group_start_callback, pattern="^policy_change_group_start\|"))
-    application.add_handler(CallbackQueryHandler(policy_change_group_execute_callback, pattern="^policy_change_group_execute\|"))
-    application.add_handler(CallbackQueryHandler(monitor_select_group_callback, pattern="^monitor_select_group\|"))
-    application.add_handler(CallbackQueryHandler(monitor_purge_old_ip_logs_callback, pattern="^monitor_purge_logs\|"))
+    application.add_handler(CallbackQueryHandler(group_delete_confirm_callback, pattern=r"^group_delete_confirm\|"))
+    application.add_handler(CallbackQueryHandler(group_delete_execute_callback, pattern=r"^group_delete_execute\|"))
+    application.add_handler(CallbackQueryHandler(group_edit_start_callback, pattern=r"^group_edit_start\|"))
+    application.add_handler(CallbackQueryHandler(monitor_select_group_callback, pattern=r"^monitor_select_group\|"))
+    application.add_handler(CallbackQueryHandler(monitor_change_group_start_callback, pattern=r"^monitor_change_group_start\|"))
+    application.add_handler(CallbackQueryHandler(monitor_change_group_execute_callback, pattern=r"^monitor_change_group_execute\|"))
+    application.add_handler(CallbackQueryHandler(policy_change_group_start_callback, pattern=r"^policy_change_group_start\|"))
+    application.add_handler(CallbackQueryHandler(policy_change_group_execute_callback, pattern=r"^policy_change_group_execute\|"))
+    application.add_handler(CallbackQueryHandler(monitor_select_group_callback, pattern=r"^monitor_select_group\|"))
+    application.add_handler(CallbackQueryHandler(monitor_purge_old_ip_logs_callback, pattern=r"^monitor_purge_logs\|"))
 
-    application.add_handler(CallbackQueryHandler(toggle_maintenance_callback, pattern="^toggle_maintenance\|"))
+    application.add_handler(CallbackQueryHandler(toggle_maintenance_callback, pattern=r"^toggle_maintenance\|"))
 
-    application.add_handler(CallbackQueryHandler(wizard_select_account_callback, pattern="^wizard_select_account\|"))
-    application.add_handler(CallbackQueryHandler(wizard_select_zone_callback, pattern="^wizard_select_zone\|"))
-    application.add_handler(CallbackQueryHandler(wizard_set_monitoring_callback, pattern="^wizard_set_monitoring\|"))
+    application.add_handler(CallbackQueryHandler(wizard_select_account_callback, pattern=r"^wizard_select_account\|"))
+    application.add_handler(CallbackQueryHandler(wizard_select_zone_callback, pattern=r"^wizard_select_zone\|"))
+    application.add_handler(CallbackQueryHandler(wizard_set_monitoring_callback, pattern=r"^wizard_set_monitoring\|"))
     application.add_handler(CallbackQueryHandler(wizard_start_callback, pattern="^wizard_start$"))
-    application.add_handler(CallbackQueryHandler(wizard_set_type_callback, pattern="^wizard_set_type\|"))
+    application.add_handler(CallbackQueryHandler(wizard_set_type_callback, pattern=r"^wizard_set_type\|"))
     application.add_handler(CallbackQueryHandler(wizard_cancel_callback, pattern="^wizard_cancel$"))
     application.add_handler(CallbackQueryHandler(wizard_lb_add_manual_callback, pattern="^wizard_lb_add_manual$"))
 
     application.add_handler(CallbackQueryHandler(bulk_start_callback, pattern="^bulk_start$"))
     application.add_handler(CallbackQueryHandler(bulk_cancel_callback, pattern="^bulk_cancel$"))
-    application.add_handler(CallbackQueryHandler(bulk_select_all_callback, pattern="^bulk_select_all\|"))
-    application.add_handler(CallbackQueryHandler(bulk_select_callback, pattern="^bulk_select\|"))
+    application.add_handler(CallbackQueryHandler(bulk_select_all_callback, pattern=r"^bulk_select_all\|"))
+    application.add_handler(CallbackQueryHandler(bulk_select_callback, pattern=r"^bulk_select\|"))
     application.add_handler(CallbackQueryHandler(bulk_delete_confirm_callback, pattern="^bulk_delete_confirm$"))
     application.add_handler(CallbackQueryHandler(bulk_delete_execute_callback, pattern="^bulk_delete_execute$"))
     application.add_handler(CallbackQueryHandler(bulk_change_ip_start_callback, pattern="^bulk_change_ip_start$"))
     application.add_handler(CallbackQueryHandler(bulk_change_ip_execute_callback, pattern="^bulk_change_ip_execute$"))
 
-    application.add_handler(CallbackQueryHandler(set_lang_callback, pattern="^set_lang\|"))
+    application.add_handler(CallbackQueryHandler(set_lang_callback, pattern=r"^set_lang\|"))
     application.add_handler(CallbackQueryHandler(go_to_settings_callback, pattern="^go_to_settings$"))
     application.add_handler(CallbackQueryHandler(back_to_settings_main_callback, pattern="^back_to_settings_main$"))
     application.add_handler(CallbackQueryHandler(health_interval_menu_callback, pattern="^health_interval_menu$"))
@@ -13014,84 +12915,85 @@ def main():
     application.add_handler(CallbackQueryHandler(go_to_settings_from_startup_callback, pattern="^go_to_settings_from_startup$"))
     application.add_handler(CallbackQueryHandler(sync_now_callback, pattern="^sync_now$"))
     application.add_handler(CallbackQueryHandler(reporting_menu_callback, pattern="^reporting_menu$"))
-    application.add_handler(CallbackQueryHandler(generate_report_callback, pattern="^report_generate\|"))
+    application.add_handler(CallbackQueryHandler(generate_report_callback, pattern=r"^report_generate\|"))
 
     application.add_handler(CallbackQueryHandler(show_settings_notifications_menu, pattern="^settings_notifications$"))
-    application.add_handler(CallbackQueryHandler(notification_edit_recipients_callback, pattern="^notification_edit_recipients\|"))
+    application.add_handler(CallbackQueryHandler(notification_edit_recipients_callback, pattern=r"^notification_edit_recipients\|"))
     application.add_handler(CallbackQueryHandler(notification_add_member_start_callback, pattern="^notification_add_member_start$"))
     application.add_handler(CallbackQueryHandler(notification_remove_member_start_callback, pattern="^notification_remove_member_start$"))
-    application.add_handler(CallbackQueryHandler(notification_remove_member_execute_callback, pattern="^notification_remove_member_execute\|"))
+    application.add_handler(CallbackQueryHandler(notification_remove_member_execute_callback, pattern=r"^notification_remove_member_execute\|"))
     application.add_handler(CallbackQueryHandler(toggle_notifications_callback, pattern="^toggle_notifications$"))
     application.add_handler(CallbackQueryHandler(add_recipient_start_callback, pattern="^add_recipient_start$"))
     application.add_handler(CallbackQueryHandler(remove_recipient_start_callback, pattern="^remove_recipient_start$"))
-    application.add_handler(CallbackQueryHandler(remove_recipient_confirm_callback, pattern="^remove_recipient_confirm\|"))
+    application.add_handler(CallbackQueryHandler(remove_recipient_confirm_callback, pattern=r"^remove_recipient_confirm\|"))
     application.add_handler(CallbackQueryHandler(user_management_menu_callback, pattern="^user_management_menu$"))
     application.add_handler(CallbackQueryHandler(admin_add_start_callback, pattern="^admin_add_start$"))
     application.add_handler(CallbackQueryHandler(admin_remove_start_callback, pattern="^admin_remove_start$"))
-    application.add_handler(CallbackQueryHandler(admin_remove_confirm_callback, pattern="^admin_remove_confirm\|"))
+    application.add_handler(CallbackQueryHandler(admin_remove_confirm_callback, pattern=r"^admin_remove_confirm\|"))
 
-    application.add_handler(CallbackQueryHandler(copy_monitoring_confirm_callback, pattern="^copy_monitoring_confirm\|"))
-    application.add_handler(CallbackQueryHandler(failover_start_backup_monitoring_callback, pattern="^failover_start_backup_monitoring\|"))
+    application.add_handler(CallbackQueryHandler(copy_monitoring_confirm_callback, pattern=r"^copy_monitoring_confirm\|"))
+    application.add_handler(CallbackQueryHandler(failover_start_backup_monitoring_callback, pattern=r"^failover_start_backup_monitoring\|"))
     application.add_handler(CallbackQueryHandler(settings_failover_policies_callback, pattern="^settings_failover_policies$"))
-    application.add_handler(CallbackQueryHandler(failover_policy_view_callback, pattern="^failover_policy_view\|"))
-    application.add_handler(CallbackQueryHandler(failover_policy_edit_callback, pattern="^failover_policy_edit\|"))
+    application.add_handler(CallbackQueryHandler(apply_primary_now_callback, pattern=r"^apply_primary\|[a-f0-9]{16}\|[a-f0-9]{16}$", block=False))
+    application.add_handler(CallbackQueryHandler(failover_policy_view_callback, pattern=r"^failover_policy_view\|"))
+    application.add_handler(CallbackQueryHandler(failover_policy_edit_callback, pattern=r"^failover_policy_edit\|"))
     application.add_handler(CallbackQueryHandler(failover_policy_add_start_callback, pattern="^failover_policy_add_start$"))
-    application.add_handler(CallbackQueryHandler(failover_policy_delete_callback, pattern="^failover_policy_delete\|"))
-    application.add_handler(CallbackQueryHandler(failover_policy_delete_confirm_callback, pattern="^failover_policy_delete_confirm\|"))
-    application.add_handler(CallbackQueryHandler(failover_policy_edit_field_callback, pattern="^failover_policy_edit_field\|"))
-    application.add_handler(CallbackQueryHandler(failover_policy_toggle_callback, pattern="^failover_policy_toggle\|"))
-    application.add_handler(CallbackQueryHandler(failover_policy_toggle_failback_callback, pattern="^failover_policy_toggle_failback\|"))
-    application.add_handler(CallbackQueryHandler(failover_policy_set_account_callback, pattern="^failover_policy_set_account\|"))
-    application.add_handler(CallbackQueryHandler(failover_policy_set_zone_callback, pattern="^failover_policy_set_zone\|"))
+    application.add_handler(CallbackQueryHandler(failover_policy_delete_callback, pattern=r"^failover_policy_delete\|"))
+    application.add_handler(CallbackQueryHandler(failover_policy_delete_confirm_callback, pattern=r"^failover_policy_delete_confirm\|"))
+    application.add_handler(CallbackQueryHandler(failover_policy_edit_field_callback, pattern=r"^failover_policy_edit_field\|"))
+    application.add_handler(CallbackQueryHandler(failover_policy_toggle_callback, pattern=r"^failover_policy_toggle\|"))
+    application.add_handler(CallbackQueryHandler(failover_policy_toggle_failback_callback, pattern=r"^failover_policy_toggle_failback\|"))
+    application.add_handler(CallbackQueryHandler(failover_policy_set_account_callback, pattern=r"^failover_policy_set_account\|"))
+    application.add_handler(CallbackQueryHandler(failover_policy_set_zone_callback, pattern=r"^failover_policy_set_zone\|"))
     application.add_handler(CallbackQueryHandler(add_policy_failover_manual_primary_callback, pattern="^add_policy_failover_manual_primary$"))
     application.add_handler(CallbackQueryHandler(add_policy_failover_from_list_primary_callback, pattern="^add_policy_failover_from_list_primary$"))
     application.add_handler(CallbackQueryHandler(add_policy_failover_select_records_callback, pattern="^add_policy_failover_select_records$"))
 
     application.add_handler(CallbackQueryHandler(settings_lb_policies_callback, pattern="^settings_lb_policies$"))
-    application.add_handler(CallbackQueryHandler(lb_policy_view_callback, pattern="^lb_policy_view\|"))
-    application.add_handler(CallbackQueryHandler(lb_policy_edit_callback, pattern="^lb_policy_edit\|"))
+    application.add_handler(CallbackQueryHandler(lb_policy_view_callback, pattern=r"^lb_policy_view\|"))
+    application.add_handler(CallbackQueryHandler(lb_policy_edit_callback, pattern=r"^lb_policy_edit\|"))
     application.add_handler(CallbackQueryHandler(lb_policy_add_start_callback, pattern="^lb_policy_add_start$"))
-    application.add_handler(CallbackQueryHandler(lb_policy_delete_callback, pattern="^lb_policy_delete\|"))
-    application.add_handler(CallbackQueryHandler(lb_policy_delete_confirm_callback, pattern="^lb_policy_delete_confirm\|"))
-    application.add_handler(CallbackQueryHandler(lb_policy_edit_field_callback, pattern="^lb_policy_edit_field\|"))
-    application.add_handler(CallbackQueryHandler(lb_policy_toggle_callback, pattern="^lb_policy_toggle\|"))
-    application.add_handler(CallbackQueryHandler(lb_policy_set_account_callback, pattern="^lb_policy_set_account\|"))
-    application.add_handler(CallbackQueryHandler(lb_policy_set_zone_callback, pattern="^lb_policy_set_zone\|"))
-    application.add_handler(CallbackQueryHandler(lb_policy_change_algo_callback, pattern="^lb_policy_change_algo\|"))
-    application.add_handler(CallbackQueryHandler(policy_add_select_group_callback, pattern="^policy_add_select_group\|"))
+    application.add_handler(CallbackQueryHandler(lb_policy_delete_callback, pattern=r"^lb_policy_delete\|"))
+    application.add_handler(CallbackQueryHandler(lb_policy_delete_confirm_callback, pattern=r"^lb_policy_delete_confirm\|"))
+    application.add_handler(CallbackQueryHandler(lb_policy_edit_field_callback, pattern=r"^lb_policy_edit_field\|"))
+    application.add_handler(CallbackQueryHandler(lb_policy_toggle_callback, pattern=r"^lb_policy_toggle\|"))
+    application.add_handler(CallbackQueryHandler(lb_policy_set_account_callback, pattern=r"^lb_policy_set_account\|"))
+    application.add_handler(CallbackQueryHandler(lb_policy_set_zone_callback, pattern=r"^lb_policy_set_zone\|"))
+    application.add_handler(CallbackQueryHandler(lb_policy_change_algo_callback, pattern=r"^lb_policy_change_algo\|"))
+    application.add_handler(CallbackQueryHandler(policy_add_select_group_callback, pattern=r"^policy_add_select_group\|"))
     application.add_handler(CallbackQueryHandler(lb_ip_list_menu, pattern="^lb_ip_list_menu$"))
-    application.add_handler(CallbackQueryHandler(lb_ip_edit_menu, pattern="^lb_ip_select\|"))
-    application.add_handler(CallbackQueryHandler(lb_ip_edit_start_callback, pattern="^lb_ip_edit_start\|"))
-    application.add_handler(CallbackQueryHandler(lb_ip_delete_prompt_callback, pattern="^lb_ip_delete_prompt\|"))
-    application.add_handler(CallbackQueryHandler(lb_ip_delete_confirm_callback, pattern="^lb_ip_delete_confirm\|"))
+    application.add_handler(CallbackQueryHandler(lb_ip_edit_menu, pattern=r"^lb_ip_select\|"))
+    application.add_handler(CallbackQueryHandler(lb_ip_edit_start_callback, pattern=r"^lb_ip_edit_start\|"))
+    application.add_handler(CallbackQueryHandler(lb_ip_delete_prompt_callback, pattern=r"^lb_ip_delete_prompt\|"))
+    application.add_handler(CallbackQueryHandler(lb_ip_delete_confirm_callback, pattern=r"^lb_ip_delete_confirm\|"))
     application.add_handler(CallbackQueryHandler(lb_ip_add_start_callback, pattern="^lb_ip_add_start$"))
     application.add_handler(CallbackQueryHandler(lb_ip_toggle_enable_callback, pattern="^lb_ip_toggle_enable$"))
     application.add_handler(CallbackQueryHandler(lb_add_item_manual_callback, pattern="^lb_add_item_manual$"))
     application.add_handler(CallbackQueryHandler(lb_add_item_list_start_account_callback, pattern="^lb_add_item_list_start_account$"))
-    application.add_handler(CallbackQueryHandler(lb_add_item_list_select_account_callback, pattern="^lb_add_item_list_select_account\|"))
-    application.add_handler(CallbackQueryHandler(lb_add_item_list_select_zone_callback, pattern="^lb_add_item_list_select_zone\|"))
-    application.add_handler(CallbackQueryHandler(lb_add_item_list_toggle_record_callback, pattern="^lb_add_item_list_toggle_record\|"))
+    application.add_handler(CallbackQueryHandler(lb_add_item_list_select_account_callback, pattern=r"^lb_add_item_list_select_account\|"))
+    application.add_handler(CallbackQueryHandler(lb_add_item_list_select_zone_callback, pattern=r"^lb_add_item_list_select_zone\|"))
+    application.add_handler(CallbackQueryHandler(lb_add_item_list_toggle_record_callback, pattern=r"^lb_add_item_list_toggle_record\|"))
     application.add_handler(CallbackQueryHandler(lb_add_item_list_confirm_callback, pattern="^lb_add_item_list_confirm$"))
     application.add_handler(CallbackQueryHandler(lb_edit_item_manual_callback, pattern="^lb_edit_item_manual$"))
     application.add_handler(CallbackQueryHandler(add_policy_lb_manual_callback, pattern="^add_policy_lb_manual$"))
     application.add_handler(CallbackQueryHandler(add_policy_lb_from_list_callback, pattern="^add_policy_lb_from_list$"))
     application.add_handler(CallbackQueryHandler(add_policy_lb_select_records_callback, pattern="^add_policy_lb_select_records$"))
     application.add_handler(CallbackQueryHandler(confirm_pool_selection_callback, pattern="^confirm_pool_selection$"))
-    application.add_handler(CallbackQueryHandler(lb_force_rotate_callback, pattern="^lb_force_rotate\|"))
+    application.add_handler(CallbackQueryHandler(lb_force_rotate_callback, pattern=r"^lb_force_rotate\|"))
 
     application.add_handler(CallbackQueryHandler(policy_force_update_nodes_callback, pattern="^policy_force_update_nodes$"))
-    application.add_handler(CallbackQueryHandler(policy_edit_nodes_start_callback, pattern="^policy_edit_nodes\|"))
-    application.add_handler(CallbackQueryHandler(policy_country_page_callback, pattern="^policy_country_page\|"))
-    application.add_handler(CallbackQueryHandler(policy_select_country_callback, pattern="^policy_select_country\|"))
-    application.add_handler(CallbackQueryHandler(policy_nodes_page_callback, pattern="^policy_nodes_page\|"))
-    application.add_handler(CallbackQueryHandler(policy_toggle_node_callback, pattern="^policy_toggle_node\|"))
+    application.add_handler(CallbackQueryHandler(policy_edit_nodes_start_callback, pattern=r"^policy_edit_nodes\|"))
+    application.add_handler(CallbackQueryHandler(policy_country_page_callback, pattern=r"^policy_country_page\|"))
+    application.add_handler(CallbackQueryHandler(policy_select_country_callback, pattern=r"^policy_select_country\|"))
+    application.add_handler(CallbackQueryHandler(policy_nodes_page_callback, pattern=r"^policy_nodes_page\|"))
+    application.add_handler(CallbackQueryHandler(policy_toggle_node_callback, pattern=r"^policy_toggle_node\|"))
     application.add_handler(CallbackQueryHandler(policy_confirm_nodes_callback, pattern="^policy_confirm_nodes$"))
     application.add_handler(CallbackQueryHandler(policy_nodes_select_all_global_callback, pattern="^policy_nodes_select_all_global$"))
     application.add_handler(CallbackQueryHandler(policy_nodes_clear_all_global_callback, pattern="^policy_nodes_clear_all_global$"))
-    application.add_handler(CallbackQueryHandler(policy_records_page_callback, pattern="^policy_records_page\|"))
-    application.add_handler(CallbackQueryHandler(policy_select_record_callback, pattern="^policy_select_record\|"))
+    application.add_handler(CallbackQueryHandler(policy_records_page_callback, pattern=r"^policy_records_page\|"))
+    application.add_handler(CallbackQueryHandler(policy_select_record_callback, pattern=r"^policy_select_record\|"))
     application.add_handler(CallbackQueryHandler(policy_confirm_records_callback, pattern="^policy_confirm_records$"))
-    application.add_handler(CallbackQueryHandler(policy_set_failback_callback, pattern="^policy_set_failback\|"))
+    application.add_handler(CallbackQueryHandler(policy_set_failback_callback, pattern=r"^policy_set_failback\|"))
 
     application.add_handler(CallbackQueryHandler(noop_callback, pattern="^noop$"))
     
@@ -13112,73 +13014,73 @@ def main():
         (hcloud_create_review_callback, r'^hcloud_create_review$'),
         (hcloud_traffic_alert_toggle_callback, r'^hcloud_outgoing_alert_toggle$'),
         (hcloud_menu_callback, "^hcloud_menu$"),
-        (hcloud_account_callback, "^hcloud_account\|"),
-        (hcloud_servers_callback, "^hcloud_servers(\|\d+)?$"),
-        (hcloud_server_callback, "^hcloud_server\|[^|]+$"),
-        (hcloud_confirm_callback, "^hcloud_confirm\|"),
-        (hcloud_action_callback, "^hcloud_action\|"),
-        (hcloud_delete_confirm_callback, "^hcloud_delete_confirm\|"),
-        (hcloud_server_unprotect_delete_callback, "^hcloud_server_unprotect_delete\|"),
-        (hcloud_delete_server_callback, "^hcloud_delete_server\|"),
-        (hcloud_rebuild_select_callback, "^hcloud_rebuild_select\|"),
-        (hcloud_rebuild_confirm_callback, "^hcloud_rebuild_confirm\|"),
-        (hcloud_rebuild_callback, "^hcloud_rebuild\|"),
-        (hcloud_rescale_select_callback, "^hcloud_rescale_select\|"),
-        (hcloud_rescale_confirm_callback, "^hcloud_rescale_confirm\|"),
-        (hcloud_rescale_callback, "^hcloud_rescale\|"),
-        (hcloud_rename_server_start_callback, "^hcloud_rename_server_start\|"),
-        (hcloud_snapshots_callback, "^hcloud_snapshots(\|\d+)?$"),
-        (hcloud_server_snapshots_callback, "^hcloud_server_snapshots\|"),
-        (hcloud_snapshot_callback, "^hcloud_snapshot\|"),
-        (hcloud_snapshot_create_callback, "^hcloud_snapshot_create\|"),
-        (hcloud_snapshot_delete_confirm_callback, "^hcloud_snapshot_delete_confirm\|"),
-        (hcloud_snapshot_delete_callback, "^hcloud_snapshot_delete\|"),
-        (hcloud_snapshot_unprotect_callback, "^hcloud_snapshot_unprotect\|"),
-        (hcloud_snapshot_protect_callback, "^hcloud_snapshot_protect\|"),
-        (hcloud_firewalls_callback, "^hcloud_firewalls(\|\d+)?$"),
-        (hcloud_firewall_attach_select_callback, "^hcloud_firewall_attach_select\|"),
-        (hcloud_firewall_callback, "^hcloud_firewall\|"),
-        (hcloud_server_firewalls_callback, "^hcloud_server_firewalls\|"),
-        (hcloud_server_firewall_attach_select_callback, "^hcloud_server_firewall_attach_select\|"),
-        (hcloud_server_firewall_attach_confirm_callback, "^hcloud_server_firewall_attach_confirm\|"),
-        (hcloud_server_firewall_attach_callback, "^hcloud_server_firewall_attach\|"),
-        (hcloud_server_firewall_detach_confirm_callback, "^hcloud_server_firewall_detach_confirm\|"),
-        (hcloud_server_firewall_detach_callback, "^hcloud_server_firewall_detach\|"),
+        (hcloud_account_callback, r"^hcloud_account\|"),
+        (hcloud_servers_callback, r"^hcloud_servers(\|\d+)?$"),
+        (hcloud_server_callback, r"^hcloud_server\|[^|]+$"),
+        (hcloud_confirm_callback, r"^hcloud_confirm\|"),
+        (hcloud_action_callback, r"^hcloud_action\|"),
+        (hcloud_delete_confirm_callback, r"^hcloud_delete_confirm\|"),
+        (hcloud_server_unprotect_delete_callback, r"^hcloud_server_unprotect_delete\|"),
+        (hcloud_delete_server_callback, r"^hcloud_delete_server\|"),
+        (hcloud_rebuild_select_callback, r"^hcloud_rebuild_select\|"),
+        (hcloud_rebuild_confirm_callback, r"^hcloud_rebuild_confirm\|"),
+        (hcloud_rebuild_callback, r"^hcloud_rebuild\|"),
+        (hcloud_rescale_select_callback, r"^hcloud_rescale_select\|"),
+        (hcloud_rescale_confirm_callback, r"^hcloud_rescale_confirm\|"),
+        (hcloud_rescale_callback, r"^hcloud_rescale\|"),
+        (hcloud_rename_server_start_callback, r"^hcloud_rename_server_start\|"),
+        (hcloud_snapshots_callback, r"^hcloud_snapshots(\|\d+)?$"),
+        (hcloud_server_snapshots_callback, r"^hcloud_server_snapshots\|"),
+        (hcloud_snapshot_callback, r"^hcloud_snapshot\|"),
+        (hcloud_snapshot_create_callback, r"^hcloud_snapshot_create\|"),
+        (hcloud_snapshot_delete_confirm_callback, r"^hcloud_snapshot_delete_confirm\|"),
+        (hcloud_snapshot_delete_callback, r"^hcloud_snapshot_delete\|"),
+        (hcloud_snapshot_unprotect_callback, r"^hcloud_snapshot_unprotect\|"),
+        (hcloud_snapshot_protect_callback, r"^hcloud_snapshot_protect\|"),
+        (hcloud_firewalls_callback, r"^hcloud_firewalls(\|\d+)?$"),
+        (hcloud_firewall_attach_select_callback, r"^hcloud_firewall_attach_select\|"),
+        (hcloud_firewall_callback, r"^hcloud_firewall\|"),
+        (hcloud_server_firewalls_callback, r"^hcloud_server_firewalls\|"),
+        (hcloud_server_firewall_attach_select_callback, r"^hcloud_server_firewall_attach_select\|"),
+        (hcloud_server_firewall_attach_confirm_callback, r"^hcloud_server_firewall_attach_confirm\|"),
+        (hcloud_server_firewall_attach_callback, r"^hcloud_server_firewall_attach\|"),
+        (hcloud_server_firewall_detach_confirm_callback, r"^hcloud_server_firewall_detach_confirm\|"),
+        (hcloud_server_firewall_detach_callback, r"^hcloud_server_firewall_detach\|"),
         (hcloud_fip_delete_confirm_callback, "^hcloud_fip_delete_confirm\\|"),
         (hcloud_fip_delete_callback, "^hcloud_fip_delete\\|"),
         (hcloud_primary_delete_confirm_callback, "^hcloud_primary_delete_confirm\\|"),
         (hcloud_primary_delete_callback, "^hcloud_primary_delete\\|"),
         (hcloud_fips_callback, "^hcloud_fips(\\|\\d+)?$"),
-        (hcloud_fip_callback, "^hcloud_fip\|"),
-        (hcloud_fip_assign_select_callback, "^hcloud_fip_assign_select\|"),
-        (hcloud_fip_assign_confirm_callback, "^hcloud_fip_assign_confirm\|"),
-        (hcloud_fip_assign_callback, "^hcloud_fip_assign\|"),
-        (hcloud_fip_unassign_confirm_callback, "^hcloud_fip_unassign_confirm\|"),
-        (hcloud_fip_unassign_callback, "^hcloud_fip_unassign\|"),
+        (hcloud_fip_callback, r"^hcloud_fip\|"),
+        (hcloud_fip_assign_select_callback, r"^hcloud_fip_assign_select\|"),
+        (hcloud_fip_assign_confirm_callback, r"^hcloud_fip_assign_confirm\|"),
+        (hcloud_fip_assign_callback, r"^hcloud_fip_assign\|"),
+        (hcloud_fip_unassign_confirm_callback, r"^hcloud_fip_unassign_confirm\|"),
+        (hcloud_fip_unassign_callback, r"^hcloud_fip_unassign\|"),
         (hcloud_primary_ips_callback, "^hcloud_primary_ips(\\|\\d+)?$"),
-        (hcloud_primary_ip_callback, "^hcloud_primary_ip\|"),
-        (hcloud_server_primary_ips_callback, "^hcloud_server_primary_ips\|"),
-        (hcloud_primary_assign_select_callback, "^hcloud_primary_assign_select\|"),
-        (hcloud_primary_assign_confirm_callback, "^hcloud_primary_assign_confirm\|"),
-        (hcloud_primary_assign_callback, "^hcloud_primary_assign\|"),
-        (hcloud_primary_unassign_confirm_callback, "^hcloud_primary_unassign_confirm\|"),
-        (hcloud_primary_unassign_callback, "^hcloud_primary_unassign\|"),
-        (hcloud_primary_protect_callback, "^hcloud_primary_protect\|"),
+        (hcloud_primary_ip_callback, r"^hcloud_primary_ip\|"),
+        (hcloud_server_primary_ips_callback, r"^hcloud_server_primary_ips\|"),
+        (hcloud_primary_assign_select_callback, r"^hcloud_primary_assign_select\|"),
+        (hcloud_primary_assign_confirm_callback, r"^hcloud_primary_assign_confirm\|"),
+        (hcloud_primary_assign_callback, r"^hcloud_primary_assign\|"),
+        (hcloud_primary_unassign_confirm_callback, r"^hcloud_primary_unassign_confirm\|"),
+        (hcloud_primary_unassign_callback, r"^hcloud_primary_unassign\|"),
+        (hcloud_primary_protect_callback, r"^hcloud_primary_protect\|"),
         (hcloud_usage_callback, "^hcloud_usage(\\|\\d+)?$"),
         (hcloud_create_server_start_callback, "^hcloud_create_server_start$"),
-        (hcloud_create_server_type_page_callback, "^hcloud_create_type_page\|"),
-        (hcloud_create_type_callback, "^hcloud_create_type\|"),
-        (hcloud_create_image_page_callback, "^hcloud_create_image_page\|"),
-        (hcloud_create_image_callback, "^hcloud_create_image\|"),
+        (hcloud_create_server_type_page_callback, r"^hcloud_create_type_page\|"),
+        (hcloud_create_type_callback, r"^hcloud_create_type\|"),
+        (hcloud_create_image_page_callback, r"^hcloud_create_image_page\|"),
+        (hcloud_create_image_callback, r"^hcloud_create_image\|"),
         (hcloud_create_location_retry_callback, "^hcloud_create_location_retry$"),
-        (hcloud_create_location_callback, "^hcloud_create_location\|"),
+        (hcloud_create_location_callback, r"^hcloud_create_location\|"),
         (hcloud_create_confirm_callback, "^hcloud_create_confirm(\\|[a-f0-9]+)?$"),
         (hcloud_traffic_alert_toggle_callback, "^hcloud_traffic_alert_toggle$"),
         (hcloud_create_fip_start_callback, "^hcloud_create_fip_start$"),
-        (hcloud_create_fip_callback, "^hcloud_create_fip\|"),
+        (hcloud_create_fip_callback, r"^hcloud_create_fip\|"),
         (hcloud_create_primary_start_callback, "^hcloud_create_primary_start$"),
-        (hcloud_create_primary_for_server_callback, "^hcloud_create_primary_for_server\|"),
-        (hcloud_create_primary_callback, "^hcloud_create_primary\|"),
+        (hcloud_create_primary_for_server_callback, r"^hcloud_create_primary_for_server\|"),
+        (hcloud_create_primary_callback, r"^hcloud_create_primary\|"),
     ]
     
     for callback_func, pattern in hcloud_callbacks:
@@ -13186,12 +13088,12 @@ def main():
         application.add_handler(CallbackQueryHandler(wrapped_handler, pattern=pattern))
     
     wrapped_handler = create_hcloud_handler(hcloud_create_primary_start_callback)
-    application.add_handler(CallbackQueryHandler(wrapped_handler, pattern="^hcloud_create_primary_for_server_start\|"))
+    application.add_handler(CallbackQueryHandler(wrapped_handler, pattern=r"^hcloud_create_primary_for_server_start\|"))
 
     application.add_handler(CallbackQueryHandler(settings_backup_menu_callback, pattern="^settings_backup_menu$"))
     application.add_handler(CallbackQueryHandler(settings_export_callback, pattern="^settings_export$"))
-    application.add_handler(CallbackQueryHandler(settings_import_start_callback, pattern="^settings_import_start\|"))
-    application.add_handler(CallbackQueryHandler(settings_import_apply_callback, pattern="^settings_import_apply\|"))
+    application.add_handler(CallbackQueryHandler(settings_import_start_callback, pattern=r"^settings_import_start\|"))
+    application.add_handler(CallbackQueryHandler(settings_import_apply_callback, pattern=r"^settings_import_apply\|"))
 
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     application.add_handler(MessageHandler(filters.Document.MimeType("application/json"), handle_document))
