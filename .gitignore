@@ -6,3 +6,5 @@ __pycache__/
 .dockerignore
 hcloud_cost_history.json
 hcloud_cost_history.json.tmp
+monitoring_log.json
+monitoring_log.json.*
