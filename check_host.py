@@ -11,7 +11,7 @@ from typing import Dict, Any, Optional, List, Tuple
 
 logger = logging.getLogger(__name__)
 
-CHECK_HOST_MODULE_VERSION = "2026-10-09-shared-request-pacing"
+CHECK_HOST_MODULE_VERSION = "shared-ip-health-v2"
 logger.warning(f"Loaded check_host.py version: {CHECK_HOST_MODULE_VERSION}")
 
 API_BASE_URL = "https://check-host.net"
@@ -90,7 +90,6 @@ async def _api_get(client, url, **kwargs):
         delay = max(0.0, _NEXT_REQUEST_AT-time.monotonic())
         if delay:
             await asyncio.sleep(delay)
-        # An in-flight response may have started a cooldown while this task waited.
         if rate_limit_remaining():
             raise CheckHostRateLimited()
         _NEXT_REQUEST_AT = time.monotonic()+_ADAPTIVE_REQUEST_INTERVAL
@@ -155,7 +154,20 @@ async def _fetch_nodes_from_api() -> Optional[Dict[str, Any]]:
         logger.warning(f"Could not fetch Check-Host nodes from official API: {exc}")
         return None
 
+_NODES_LOCK = asyncio.Lock()
+_NODES_RETRY_AFTER = 0.0
+
 async def get_nodes() -> Dict[str, Any]:
+    global _NODES_RETRY_AFTER
+    async with _NODES_LOCK:
+        if time.monotonic() < _NODES_RETRY_AFTER:
+            return {}
+        nodes = await _load_nodes()
+        if not nodes:
+            _NODES_RETRY_AFTER = time.monotonic() + 60
+        return nodes
+
+async def _load_nodes() -> Dict[str, Any]:
     """Return Check-Host nodes from cache or official API.
 
     No scraping and no stale built-in static node table are used in this version.
@@ -206,7 +218,7 @@ def _tcp_node_result_finished(result_data: Any) -> bool:
             return False
         if isinstance(first, dict):
             return "time" in first or "error" in first
-    return True
+    return False
 
 def _tcp_node_result_ok(result_data: Any) -> bool:
     if not _tcp_node_result_finished(result_data):
@@ -223,7 +235,20 @@ def _summarize_snapshot(snapshot: Optional[Dict[str, Any]], limit: int = 1200) -
         text = repr(snapshot)
     return text[:limit] + ("..." if len(text) > limit else "")
 
-async def perform_check(host: str, port: int, nodes: list, allow_fallback: bool = True) -> Optional[Dict[str, bool]]:
+def node_verdict(results, nodes, threshold):
+    """Pending or unrequested nodes cannot count toward an UP or DOWN verdict."""
+    if not isinstance(results, dict) or not 1 <= threshold <= len(nodes):
+        return None
+    failures = sum(results.get(node) is False for node in nodes)
+    successes = sum(results.get(node) is True for node in nodes)
+    if failures >= threshold:
+        return False
+    if successes > len(nodes) - threshold:
+        return True
+    return None
+
+async def perform_check(host: str, port: int, nodes: list, allow_fallback: bool = True,
+                        thresholds=None) -> Optional[Dict[str, bool]]:
     """Perform a TCP check with Check-Host.
 
     This version:
@@ -239,9 +264,12 @@ async def perform_check(host: str, port: int, nodes: list, allow_fallback: bool 
     async with _CHECK_HOST_SEMAPHORE:
         if rate_limit_remaining():
             return None
-        return await _perform_check_limited(host, port, nodes, allow_fallback=allow_fallback)
+        return await _perform_check_limited(host, port, nodes, allow_fallback=allow_fallback, thresholds=thresholds)
 
-async def _perform_check_limited(host: str, port: int, nodes: list, allow_fallback: bool = True) -> Optional[Dict[str, bool]]:
+async def _perform_check_limited(host: str, port: int, nodes: list, allow_fallback: bool = True,
+                                 thresholds=None) -> Optional[Dict[str, bool]]:
+    if ':' in host and not host.startswith('['):
+        host = f'[{host}]'
     target = f"{host}:{port}"
     requested_nodes = _dedupe(list(nodes or []))
 
@@ -269,7 +297,7 @@ async def _perform_check_limited(host: str, port: int, nodes: list, allow_fallba
     for mode_name, mode_nodes in modes:
         if rate_limit_remaining():
             return None
-        result = await _attempt_check_mode(target, mode_name, mode_nodes)
+        result = await _attempt_check_mode(target, mode_name, mode_nodes, thresholds)
         if result is not None:
             return result
         if mode_name == "configured_nodes" and CHECK_HOST_AUTO_FALLBACK and allow_fallback:
@@ -277,10 +305,12 @@ async def _perform_check_limited(host: str, port: int, nodes: list, allow_fallba
 
     return None
 
-async def _attempt_check_mode(target: str, mode_name: str, mode_nodes: Optional[List[str]]) -> Optional[Dict[str, bool]]:
+async def _attempt_check_mode(target: str, mode_name: str, mode_nodes: Optional[List[str]],
+                              thresholds=None) -> Optional[Dict[str, bool]]:
     retry_delay = 8
 
-    for attempt in range(CHECK_HOST_MAX_RETRIES):
+    retries = 1 if thresholds else CHECK_HOST_MAX_RETRIES
+    for attempt in range(retries):
         try:
             await asyncio.sleep(random.uniform(0.05, 0.25))
 
@@ -292,7 +322,7 @@ async def _attempt_check_mode(target: str, mode_name: str, mode_nodes: Optional[
 
                 logger.info(
                     f"Starting Check-Host TCP check for {target} using {mode_name} "
-                    f"(attempt {attempt + 1}/{CHECK_HOST_MAX_RETRIES}, params={params})."
+                    f"(attempt {attempt + 1}/{retries}, params={params})."
                 )
 
                 response = await _api_get(client, f"{API_BASE_URL}/check-tcp", headers=REQUEST_HEADERS, params=params)
@@ -356,6 +386,14 @@ async def _attempt_check_mode(target: str, mode_name: str, mode_nodes: Optional[
                         CHECK_HOST_MIN_COMPLETED,
                         int((len(actual_nodes) * CHECK_HOST_EARLY_RATIO) + 0.999999)
                     )
+                    if thresholds:
+                        votes = {node: _tcp_node_result_ok(current_results.get(node))
+                                 for node in actual_nodes if _tcp_node_result_finished(current_results.get(node))}
+                        decisions = [node_verdict(votes, nodes, threshold) for nodes, threshold in thresholds]
+                        if True in decisions or all(value is False for value in decisions):
+                            results = current_results
+                            break
+                        continue
                     if CHECK_HOST_EARLY_RETURN and completed_count >= min(len(actual_nodes), early_needed):
                         logger.info(
                             f"Check-Host early return for {target} request_id={request_id}: "
@@ -368,7 +406,7 @@ async def _attempt_check_mode(target: str, mode_name: str, mode_nodes: Optional[
                         f"Check-Host request_id={request_id} for {target} produced no usable TCP result after "
                         f"{CHECK_HOST_MAX_WAIT}s in mode={mode_name}. Last raw snapshot: {_summarize_snapshot(last_snapshot)}"
                     )
-                    if attempt < CHECK_HOST_MAX_RETRIES - 1:
+                    if attempt < retries - 1:
                         logger.info(f"Retrying {target} in {retry_delay}s.")
                         await asyncio.sleep(retry_delay)
                         retry_delay *= 2
@@ -404,7 +442,7 @@ async def _attempt_check_mode(target: str, mode_name: str, mode_nodes: Optional[
             logger.error(f"Unexpected error during Check-Host check for {target}: {exc}", exc_info=True)
             return None
 
-        if attempt < CHECK_HOST_MAX_RETRIES - 1:
+        if attempt < retries - 1:
             logger.info(f"Retrying {target} in {retry_delay}s.")
             await asyncio.sleep(retry_delay)
             retry_delay *= 2
