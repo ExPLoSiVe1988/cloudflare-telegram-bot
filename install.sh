@@ -44,16 +44,25 @@ backup_bot_data() {
         return 1
     fi
     backup_dir=$(mktemp -d "$backup_root/backup-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX") || return 1
-    for data_file in .env config.json bot_data.pickle hcloud_cost_history.json; do
+    for data_file in .env config.json bot_data.pickle hcloud_cost_history.json monitoring_log.json; do
+        if [[ -e "$PROJECT_DIR/$data_file" || -L "$PROJECT_DIR/$data_file" ]] && [[ ! -f "$PROJECT_DIR/$data_file" ]]; then
+            echo -e "${RED}Cannot back up $data_file: not a regular file. Partial backup: $backup_dir${NC}"
+            return 1
+        fi
         if [ -f "$PROJECT_DIR/$data_file" ]; then
-            if ! cp -- "$PROJECT_DIR/$data_file" "$backup_dir/$data_file" || ! chmod 600 -- "$backup_dir/$data_file"; then
+            if ! cp -- "$PROJECT_DIR/$data_file" "$backup_dir/$data_file" ||
+               ! chmod 600 -- "$backup_dir/$data_file" ||
+               ! cmp -s -- "$PROJECT_DIR/$data_file" "$backup_dir/$data_file"; then
                 echo -e "${RED}Backup failed for $data_file. Partial backup: $backup_dir${NC}"
                 return 1
+            fi
+            if [ "$data_file" = monitoring_log.json ]; then
+                echo -e "${GREEN}Verified monitoring history backup: $backup_dir/$data_file${NC}"
             fi
         fi
     done
     LAST_DATA_BACKUP="$backup_dir"
-    echo -e "${GREEN}Configuration, bot state and Hetzner cost history backed up: $backup_dir${NC}"
+    echo -e "${GREEN}Existing bot data backed up and verified: $backup_dir${NC}"
 }
 
 resume_existing_bot() {
@@ -527,15 +536,13 @@ install_bot() {
     fi
 
     local do_reinstall_backup=false
-    if [ -f "$CONFIG_FILE" ]; then
+    if [ -f "$CONFIG_FILE" ] || [ -e "$PROJECT_DIR/monitoring_log.json" ] || [ -L "$PROJECT_DIR/monitoring_log.json" ]; then
         echo -e "\n${RED}WARNING: An existing installation was found.${NC}"
         echo -e "${YELLOW}The 'Install/Reinstall' option performs a CLEAN installation.${NC}"
         echo -e "${RED}This will ERASE your existing rules and settings (config.json).${NC}"
 
-        read -p "Back up configuration, bot state and Hetzner cost history first? (y/n): " backup_confirm
-        if [[ "$backup_confirm" == "y" || "$backup_confirm" == "Y" ]]; then
+        echo -e "${YELLOW}Existing data, including monitoring history, will be backed up before reinstalling.${NC}"
             do_reinstall_backup=true
-        fi
 
         read -p "Are you sure you want to proceed with a clean reinstallation? (y/n): " reinstall_confirm
         if [[ "$reinstall_confirm" != "y" && "$reinstall_confirm" != "Y" ]]; then
@@ -735,7 +742,7 @@ update_bot() {
     echo -e "\n${YELLOW}Checking .env for new required variables...${NC}"
     update_env_for_new_versions
 
-    echo "Preserving configuration, bot state, Hetzner cost history and node cache."
+    echo "Preserving configuration, bot state, monitoring history, Hetzner cost history and node cache."
     echo -e "\n${YELLOW}Building and restarting the bot...${NC}"
     if ! $COMPOSE_CMD up -d --build --remove-orphans; then
         echo -e "${RED}Build/start failed. Your data and backup are preserved: $LAST_DATA_BACKUP${NC}"
@@ -743,7 +750,7 @@ update_bot() {
     fi
 
     echo -e "\n${GREEN}--- Bot has been updated and restarted successfully! ---${NC}"
-    echo "Your .env, config.json, bot_data.pickle and hcloud_cost_history.json have been preserved."
+    echo "Existing .env, config.json, bot_data.pickle, monitoring_log.json and hcloud_cost_history.json have been preserved."
     echo "Data backup: $LAST_DATA_BACKUP"
 }
 
