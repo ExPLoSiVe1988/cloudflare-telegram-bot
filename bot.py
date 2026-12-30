@@ -1423,7 +1423,8 @@ async def hcloud_unused_ips_callback(update, context):
         if price is None and item['_kind'] == 'primary' and item.get('type') == 'ipv6':
             price = 0
         lock = ' 🔒' if (item.get('protection') or {}).get('delete') else ''
-        lines.append(f"• {item['_kind']} · <code>{escape_html(item.get('ip', '-'))}</code>{lock} · {hcloud_money(price, currency)}/mo")
+        kind_label = get_text('messages.hcloud_kind_' + item['_kind'], lang)
+        lines.append(f"• {kind_label} · <code>{escape_html(item.get('ip', '-'))}</code>{lock} · {hcloud_money(price, currency)}/mo")
         prefix = 'hcloud_primary_ip' if item['_kind'] == 'primary' else 'hcloud_fip'
         buttons.append([InlineKeyboardButton(f"{item.get('ip', '-')} {lock}", callback_data=f"{prefix}|{item['id']}")])
     lines.append(get_text('messages.hcloud_list_count', lang, count=len(items), page=page+1, total=pages))
@@ -1803,7 +1804,8 @@ async def hcloud_purchase_preview(update, context, kind, ip_type, location, serv
     context.user_data['hcloud_purchase'] = {'nonce': nonce, 'account': account, 'token_hash': hcloud_token_hash(token), 'kind': kind, 'type': ip_type,
                                            'location': location, 'server': server_id, 'rate': rate, 'created': time.time(), 'back': back}
     currency = pricing.get('currency') or 'EUR'
-    text = get_text('messages.hcloud_purchase_review', lang, kind=kind, ip_type=ip_type.upper(), location=escape_html(hcloud_location_text(loc)),
+    text = get_text('messages.hcloud_purchase_review', lang, kind=get_text('messages.hcloud_kind_' + kind, lang),
+                    ip_type=ip_type.upper(), location=escape_html(hcloud_location_text(loc)),
                     server=escape_html(server_id or '-'), hourly=hcloud_money(rate['hourly'], currency, 4), monthly=hcloud_money(rate['monthly'], currency))
     await send_or_edit(update, context, text, InlineKeyboardMarkup([
         [InlineKeyboardButton(get_text('buttons.confirm_action', lang), callback_data=f'hcloud_buy_ip|{nonce}')],
@@ -3286,6 +3288,7 @@ async def process_failover(context, policy, health, resolved, dns, hybrid=None, 
             return 'stale'
         status = policy_health_status(context, policy)
         status['last_action'] = None
+        status.pop('grace_expired', None)
         status.pop('checked_primary', None)
         primary_ips = resolved.get(policy.get('primary_ip'), [])
         primary = primary_ips[0] if primary_ips else None
@@ -3294,6 +3297,7 @@ async def process_failover(context, policy, health, resolved, dns, hybrid=None, 
         if not _probe_spec(policy, groups.get(policy.get('primary_monitoring_group'))):
             primary = None
         if backups and not _probe_spec(policy, groups.get(policy.get('backup_monitoring_group'))):
+            logger.warning("[FAILOVER] rule=%s invalid backup monitoring group", policy.get('policy_name'))
             backups = []
         pending = primary_pending(policy)
         if overlaps_load_balancer(config, policy):
@@ -3305,6 +3309,8 @@ async def process_failover(context, policy, health, resolved, dns, hybrid=None, 
             primary = next(iter(active))
             pending = {}
         if not primary or health.get(primary) is None:
+            logger.info("[FAILOVER] rule=%s primary=%s result=unknown; DNS unchanged",
+                        policy.get('policy_name'), primary or policy.get('primary_ip'))
             status.pop('uptime_start', None)
             status.pop('downtime_start', None)
             status['active_ip'] = None
@@ -3319,19 +3325,42 @@ async def process_failover(context, policy, health, resolved, dns, hybrid=None, 
             return 'stale'
         if not records:
             status['active_ip'] = None
+            logger.warning("[FAILOVER] rule=%s result=dns_unavailable; check selected record names, family and IDs",
+                           policy.get('policy_name'))
             return 'dns_unavailable'
         addresses = active_addresses(records)
         active = next(iter(addresses)) if len(addresses) == 1 else None
         status['active_ip'] = active
         previous = active or ', '.join(sorted(str(ip) for ip in addresses))
         retry = policy.get('dns_retry') or {}
-        if retry and health.get(retry['target']) is True and retry['target'] in [primary, *backups]:
-            if retry['event'] == 'FAILOVER' and health[primary] is True and not pending.get('requires_failback'):
-                update_policy_runtime(policy, dns_retry=None)
-            elif retry['event'] != 'FAILBACK' or policy.get('auto_failback', True):
-                status['last_action'] = retry['event']
-                return await apply_policy_dns(context, policy, dns, records, retry['target'],
-                                              retry['event'], retry['previous'], grouped=grouped)
+        if active in backups and active != primary and health.get(active) is True and health[primary] is False:
+            if retry and retry.get('event') == 'FAILOVER' and retry.get('target') == active:
+                status['last_action'] = 'FAILOVER'
+                return await apply_policy_dns(context, policy, dns, records, active, 'FAILOVER',
+                                              retry['previous'], grouped=grouped)
+            if retry and not update_policy_runtime(policy, dns_retry=None):
+                return 'stale'
+            status.update(downtime_start=None, uptime_start=None, critical_alert_sent=False)
+            return 'backup'
+        if retry:
+            target = retry.get('target')
+            event = retry.get('event')
+            retry_backup = (event == 'FAILOVER' and health[primary] is False and target in backups
+                            and target != primary and (':' in target) == (':' in primary))
+            retry_primary = (target == primary and health[primary] is True and (
+                (event == 'FAILBACK' and policy.get('auto_failback', True)) or
+                (event == 'PRIMARY_IP_CHANGE' and pending and not pending.get('requires_failback'))))
+            if health.get(target) is True and (retry_backup or retry_primary):
+                status['last_action'] = event
+                return await apply_policy_dns(context, policy, dns, records, target,
+                                              event, retry['previous'], grouped=grouped)
+            if retry_backup and not choose_backup(policy, primary, backups, health, scores or {}):
+                return 'unknown' if (len(backups) < len(policy.get('backup_ips', []))
+                                     or any(health.get(ip) is None for ip in backups)) else 'down'
+            if not update_policy_runtime(policy, dns_retry=None):
+                return 'stale'
+            retry = {}
+            status.pop('last_failure', None)
         if health[primary] is True:
             status['downtime_start'] = None
             status['critical_alert_sent'] = False
@@ -3345,6 +3374,13 @@ async def process_failover(context, policy, health, resolved, dns, hybrid=None, 
                 return 'active'
             if not policy.get('auto_failback', True):
                 status.pop('uptime_start', None)
+                if any(ip in backups and health.get(ip) is False for ip in addresses):
+                    replacement = choose_backup(policy, primary, backups, health, scores or {})
+                    if replacement:
+                        status['last_action'] = 'FAILOVER'
+                        return await apply_policy_dns(context, policy, dns, records, replacement,
+                                                      'FAILOVER', previous, grouped=grouped)
+                    return 'backup_unavailable'
                 return 'failback_disabled'
             if pending or addresses.intersection(backups):
                 now = datetime.now()
@@ -3360,20 +3396,22 @@ async def process_failover(context, policy, health, resolved, dns, hybrid=None, 
                                           grouped=grouped)
 
         status.pop('uptime_start', None)
-        if active in backups and health.get(active) is True:
-            status.update(downtime_start=None, critical_alert_sent=False)
-            return 'backup'
-        if any(ip in backups and health.get(ip) is None for ip in addresses):
-            return 'unknown'
-        if primary in addresses and not retry:
+        if addresses == {primary}:
             now = datetime.now()
             if not status.get('downtime_start'):
                 status['downtime_start'] = now.isoformat()
                 if not grouped:
                     await policy_alert(context, config, policy, 'server_alert_notification', ip=primary)
             if now - datetime.fromisoformat(status['downtime_start']) < timedelta(minutes=policy.get('failover_minutes', 2)):
+                logger.info("[FAILOVER] rule=%s result=waiting started=%s delay_minutes=%s",
+                            policy.get('policy_name'), status['downtime_start'], policy.get('failover_minutes', 2))
                 return 'waiting'
+            status['grace_expired'] = True
         backup = choose_backup(policy, primary, backups, health, scores or {})
+        logger.info("[FAILOVER] rule=%s primary=%s active=%s candidates=%s chosen=%s",
+                    policy.get('policy_name'), primary, previous,
+                    [(ip, colored_online_status(health.get(ip)), (scores or {}).get(ip)) for ip in backups],
+                    backup or '-')
         if backup:
             status['last_action'] = 'FAILOVER'
             return await apply_policy_dns(context, policy, dns, records, backup, 'FAILOVER', previous, grouped=grouped)
@@ -3429,7 +3467,7 @@ async def process_load_balancer(context, policy, health, resolved, dns, hybrid, 
                                       active or '', health.get(ip)))
         if not healthy:
             if incidents is not None and active in pool and health.get(active) is False:
-                outcome = 'down' if all(health.get(ip) is False for ip in pool) else 'backup_unknown'
+                outcome = 'down' if all(health.get(ip) is False for ip in pool) else 'lb_unknown'
                 incidents.append((active, policy_recipients(config, policy), 'p:' + policy['policy_id'],
                                   policy['policy_name'], outcome, '', False))
             if all(health.get(ip) is False for ip in pool):
@@ -3487,20 +3525,22 @@ def incident_rows(config, policy, health, resolved, outcome, status):
     target = status.get('active_ip') or ''
     if outcome == 'applied':
         outcome = 'returned' if status.get('last_action') == 'FAILBACK' else 'switched'
+        if outcome == 'switched' and health.get(ip) is True:
+            outcome = 'failback_disabled'
     if outcome == 'waiting' and health.get(ip) is True:
         outcome = 'recovering'
     if outcome == 'partial':
         target, confirmed, total = status['last_failure']
         target = f'{target} · {confirmed}/{total}'
     value = health.get(ip) if status.get('checked_primary') else None
-    if outcome == 'unknown' and value is False:
-        outcome = 'backup_unknown'
+    if outcome == 'unknown':
+        outcome = 'backup_unknown' if value is False else 'primary_unknown'
     if outcome == 'backup':
         outcome = 'switched'
     if outcome == 'active':
         outcome = 'returned'
     if outcome == 'recovering':
-        target = f"{target} · {policy.get('failback_minutes', 5)} min"
+        target = f"{target} · {policy.get('failback_minutes', 5)}"
     return [(ip, policy_recipients(config, policy), 'p:' + policy['policy_id'],
              policy['policy_name'], outcome, target, value)]
 
@@ -3510,16 +3550,22 @@ def incident_body(ip, item, lang, now):
     if item.get('unknown'):
         phase = 'unknown'
     elif item.get('recovered') is not None:
-        phase = 'recovering' if states & {'recovering', 'partial', 'dns_unavailable'} else 'restored'
+        phase = 'recovering' if states & {'recovering', 'partial', 'dns_unavailable', 'backup_unavailable'} else 'restored'
     else:
         phase = 'outage'
     elapsed = max(0, int((item.get('recovered') or now) - item['started']))
     duration = f'{elapsed // 3600:02}:{elapsed // 60 % 60:02}:{elapsed % 60:02}'
-    header = get_text('messages.incident_' + phase, lang, ip=escape_html(ip), duration=duration)
+    domains = [row[2] for key, row in rows.items() if key.startswith('m:') and not is_valid_ip(row[2])]
+    domain_only = len(rows) == 1 and bool(domains)
+    display = domains[0] if domain_only else ip
+    prefix = 'incident_domain_' if domain_only and phase in ('outage', 'restored') else 'incident_'
+    header = get_text('messages.' + prefix + phase, lang, ip=escape_html(display), duration=duration)
     lines = []
     length = len(header)
-    for name, result, target in rows.values():
+    for key, (name, result, target) in rows.items():
         label = get_text('messages.incident_row_' + result, lang, target=escape_html(target))
+        if key.startswith('m:') and not is_valid_ip(target) and target != display:
+            label = f'<code>{escape_html(target)}</code> · {label}'
         line = f'• <b>{escape_html(name[:120])}</b> — {label}'
         if length + len(line) > 3700:
             lines.append(get_text('messages.incident_more', lang, count=len(rows) - len(lines)))
@@ -3553,11 +3599,23 @@ async def publish_incidents(context, rows, *, full=False):
             for chat in recipients:
                 grouped.setdefault((chat, ip), {})[key] = (name, outcome, target, value)
         if full:
+            for key, old in list(incidents.items()):
+                if key in grouped or len(old['rows']) != 1:
+                    continue
+                identity, previous = next(iter(old['rows'].items()))
+                if not identity.startswith('m:') or is_valid_ip(previous[2]):
+                    continue
+                for destination, changes in grouped.items():
+                    if (destination[0] == key[0] and destination not in incidents
+                            and identity in changes and (changes[identity][2] == previous[2]
+                                                         or previous[2].isdecimal())):
+                        incidents[destination] = incidents.pop(key)
+                        break
             for key in list(incidents):
                 if key not in grouped:
                     incidents.pop(key, None)
         if not grouped or (not incidents and not any(
-                row[3] is False or row[1] in ('partial', 'recovering')
+                row[3] is False or row[1] in ('partial', 'recovering', 'backup_unavailable')
                 for group in grouped.values() for row in group.values())):
             return
         try:
@@ -3570,7 +3628,7 @@ async def publish_incidents(context, rows, *, full=False):
             item = incidents.get(key)
             values = [row[3] for row in changes.values()]
             if not item and False not in values and not any(
-                    row[1] in ('partial', 'recovering') for row in changes.values()):
+                    row[1] in ('partial', 'recovering', 'backup_unavailable') for row in changes.values()):
                 continue
             if not item:
                 item = incidents[key] = {'started': now, 'rows': {}}
@@ -3589,6 +3647,9 @@ async def publish_incidents(context, rows, *, full=False):
                             item['rows'].pop(identity)
             for identity, row in changes.items():
                 item['rows'][identity] = row[:3]
+            if not full and any(identity not in changes for identity in item['rows']):
+                if False not in values:
+                    values.append(False if not item.get('recovered') and not item.get('unknown') else None)
             if False in values:
                 item.pop('recovered', None)
             elif all(value is True for value in values):
@@ -3619,7 +3680,7 @@ async def publish_incidents(context, rows, *, full=False):
                     item['message_id'] = sent.message_id
                 item['sent'] = signature
                 if item.get('recovered') is not None and not item['unknown'] and not any(
-                        row[1] in ('recovering', 'partial', 'dns_unavailable', 'backup_unknown')
+                        row[1] in ('recovering', 'partial', 'dns_unavailable', 'backup_unknown', 'backup_unavailable')
                         for row in item['rows'].values()):
                     incidents.pop(key, None)
             except Exception:
@@ -3635,18 +3696,21 @@ async def check_one_policy(context, policy):
     checks = await gather_all_ips_to_check(config, resolved, only=policy)
     primary = resolved.get(policy.get('primary_ip'), [])
     if not primary or primary[0] not in checks:
+        policy_health_status(context, policy).pop('checked_primary', None)
         return 'unknown'
     cycle = current_health_cycle(config)
     health, _, _ = await perform_health_checks(context, {primary[0]: checks[primary[0]]}, cycle)
     if not policy_is_current(policy):
         return 'stale'
-    if health.get(primary[0]) is False:
+    backups = {}
+    if health.get(primary[0]) is False or (health.get(primary[0]) is True and not policy.get('auto_failback', True)
+                                           and primary_pending(policy).get('requires_failback')):
         backups = {ip: checks[ip] for value in policy.get('backup_ips', [])
                    for ip in resolved.get(value, []) if ip in checks}
         results, _, _ = await perform_health_checks(context, backups, cycle)
         health.update(results)
     scores = {}
-    if policy.get('rank_backups') and health.get(primary[0]) is False:
+    if policy.get('rank_backups') and any(health.get(ip) is True for ip in backups):
         try:
             scores = await asyncio.to_thread(backup_history, await read_monitoring_log(),
                                              set(backups), datetime.now())
@@ -3657,7 +3721,8 @@ async def check_one_policy(context, policy):
         rows = incident_rows(config, policy, health, resolved, result, policy_health_status(context, policy))
         await publish_incidents(context, rows)
         latest = context.bot_data.setdefault('last_health_results', {})
-        latest.pop(primary[0], None)
+        for ip in [primary[0], *backups]:
+            latest.pop(ip, None)
         latest.update(health)
     return result
 
@@ -3692,6 +3757,8 @@ async def apply_primary_now_callback(update, context):
     finally:
         _applying_primary.discard((identity, revision))
     key = 'primary_' + result
+    if result == 'unknown' and policy_health_status(context, policy).get('checked_primary'):
+        key = 'primary_backup_unknown'
     await query.edit_message_text(get_text('messages.' + key, lang, ip=escape_html(policy['primary_ip'])),
                                   parse_mode='HTML', reply_markup=InlineKeyboardMarkup([[
                                       InlineKeyboardButton(get_text('buttons.back_to_policy_details', lang),
@@ -4226,19 +4293,16 @@ async def health_check_job(context: ContextTypes.DEFAULT_TYPE, *, scheduled=True
 
             now_iso = datetime.now().isoformat()
 
-            if service_failure_detected_in_job:
+            if scheduled and service_failure_detected_in_job and not health_results:
                 new_failure_count = context.bot_data.get('check_host_failure_count', 0) + 1
                 context.bot_data['check_host_failure_count'] = new_failure_count
-                logger.warning(f"Check-Host service failed for one or more IPs. Failure count is now: {new_failure_count}.")
+                logger.warning("All IP checks inconclusive for %d consecutive runs", new_failure_count)
                 if new_failure_count == 3 and config.get('notifications', {}).get('enabled', True):
                     await send_notification(context, SUPER_ADMIN_IDS, 'messages.check_host_api_down_alert', add_settings_button=True)
-                logger.warning(
-                    "[HEALTH CHECK] Monitoring results are incomplete/unknown. "
-                    f"Only affected policies will be skipped. Unknown IPs: {sorted(unknown_health_ips)}"
-                )
-            elif context.bot_data.get('check_host_failure_count', 0) > 0:
+            elif scheduled and context.bot_data.get('check_host_failure_count', 0) > 0:
                 context.bot_data['check_host_failure_count'] = 0
-                logger.info("Check-Host service has recovered.")
+            if unknown_health_ips:
+                logger.warning("[HEALTH CHECK] Inconclusive IPs: %s", sorted(unknown_health_ips))
 
             context.bot_data['last_health_results'] = health_results
             context.bot_data['last_health_check_time'] = datetime.now()
@@ -4278,6 +4342,8 @@ async def health_check_job(context: ContextTypes.DEFAULT_TYPE, *, scheduled=True
                     result = await process_failover(context, policy, health_results, resolved, dns,
                                                     lb_active_ips_map, scores=scores, grouped=True)
                     state = policy_health_status(context, policy)
+                    logger.info("[FAILOVER] rule=%s result=%s active=%s", policy.get('policy_name'),
+                                result, state.get('active_ip') or '-')
                     incident_updates.extend(incident_rows(config, policy, health_results, resolved, result, state))
                 except Exception:
                     logger.exception("Failover failed: %s", policy.get('policy_name'))
@@ -4306,23 +4372,16 @@ async def health_check_job(context: ContextTypes.DEFAULT_TYPE, *, scheduled=True
                     continue
 
                 ips = resolved.get(input_addr, [])
-                if not ips:
-                    continue
                 is_currently_online = (True if any(health_results.get(ip) is True for ip in ips)
-                                       else None if any(ip not in health_results for ip in ips) else False)
-                was_previously_online = context.bot_data['monitor_status'].get(monitor_name, True)
+                                       else None if not ips or any(ip not in health_results for ip in ips) else False)
 
                 recipients = set(SUPER_ADMIN_IDS) | set(recipients_map.get(
                     f"__monitor__{monitor_name}", recipients_map['__default__']))
-                if len(ips) == 1:
-                    outcome = 'monitor_up' if is_currently_online is True else (
-                        'monitor_down' if is_currently_online is False else 'unknown')
-                    incident_updates.append((ips[0], recipients, 'm:' + monitor_name, monitor_name,
-                                             outcome, str(port), is_currently_online))
-                elif is_currently_online is not None and is_currently_online != was_previously_online \
-                        and config.get('notifications', {}).get('enabled', True):
-                    key = 'messages.monitor_up_alert' if is_currently_online else 'messages.monitor_down_alert'
-                    await send_notification(context, recipients, key, monitor_name=monitor_name, ip=input_addr, port=port)
+                outcome = 'monitor_up' if is_currently_online is True else (
+                    'monitor_down' if is_currently_online is False else 'unknown')
+                group_key = ips[0] if len(ips) == 1 else input_addr
+                incident_updates.append((group_key, recipients, 'm:' + monitor_name, monitor_name,
+                                         outcome, input_addr, is_currently_online))
                 if is_currently_online is not None:
                     context.bot_data['monitor_status'][monitor_name] = is_currently_online
             await publish_incidents(context, incident_updates, full=True)
@@ -5363,7 +5422,7 @@ async def monitor_purge_old_ip_logs_callback(update: Update, context: ContextTyp
     if await monitoring_log_transaction(load_config() or {}, purge=old_hosts):
         await query.answer(get_text('messages.monitor_logs_purged', lang, old_ip=escape_html(ip_to_purge)), show_alert=True)
     else:
-        await query.answer("No logs found for the old IP.", show_alert=True)
+        await query.answer(get_text('messages.monitor_no_old_logs', lang), show_alert=True)
 
     monitor_index = context.user_data.get('edit_monitor_index')
     if monitor_index is not None:
@@ -12716,7 +12775,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             key = 'status_lb_ok' if health_results[active] else 'status_active_down'
             return get_text('messages.' + key, lang, policy_name=name, ip=active)
         primary = normalized_address(policy.get('primary_ip'))
-        if active == primary and state.get('downtime_start'):
+        if active == primary and state.get('downtime_start') and not state.get('grace_expired'):
             key = 'status_failover_grace_period'
         elif not health_results[active]:
             key = 'status_active_down'
